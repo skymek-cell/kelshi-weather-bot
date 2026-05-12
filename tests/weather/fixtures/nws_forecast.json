@@ -1,0 +1,46 @@
+{
+    "properties": {
+        "periods": [
+            {
+                "number": 1,
+                "name": "Today",
+                "startTime": "2026-05-12T09:00:00-04:00",
+                "endTime": "2026-05-12T18:00:00-04:00",
+                "isDaytime": true,
+                "temperature": 88,
+                "temperatureUnit": "F",
+                "shortForecast": "Sunny"
+            },
+            {
+                "number": 2,
+                "name": "Tonight",
+                "startTime": "2026-05-12T18:00:00-04:00",
+                "endTime": "2026-05-13T06:00:00-04:00",
+                "isDaytime": false,
+                "temperature": 65,
+                "temperatureUnit": "F",
+                "shortForecast": "Clear"
+            },
+            {
+                "number": 3,
+                "name": "Wednesday",
+                "startTime": "2026-05-13T06:00:00-04:00",
+                "endTime": "2026-05-13T18:00:00-04:00",
+                "isDaytime": true,
+                "temperature": 91,
+                "temperatureUnit": "F",
+                "shortForecast": "Mostly Sunny"
+            },
+            {
+                "number": 4,
+                "name": "Wednesday Night",
+                "startTime": "2026-05-13T18:00:00-04:00",
+                "endTime": "2026-05-14T06:00:00-04:00",
+                "isDaytime": false,
+                "temperature": 68,
+                "temperatureUnit": "F",
+                "shortForecast": "Partly Cloudy"
+            }
+        ]
+    }
+}
