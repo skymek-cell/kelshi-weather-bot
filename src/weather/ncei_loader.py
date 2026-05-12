@@ -1,5 +1,4 @@
-from datetime import date, datetime, timezone
-from typing import Optional
+from datetime import date
 
 import aiohttp
 import pandas as pd
@@ -31,7 +30,10 @@ class NCEILoader:
                 records[d]["actual_high"] = float(item["value"])
             elif item["datatype"] == "TMIN":
                 records[d]["actual_low"] = float(item["value"])
-        rows = [{"date": date.fromisoformat(d), **v} for d, v in records.items()]
+        if not records:
+            return pd.DataFrame(columns=["date", "actual_high", "actual_low"])
+        rows = [{"date": date.fromisoformat(d), **v} for d, v in records.items()
+                if "actual_high" in v and "actual_low" in v]
         return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
     def _parse_iem_mos(self, raw: dict) -> pd.DataFrame:
@@ -60,8 +62,8 @@ class NCEILoader:
         return df
 
     async def fetch_actuals(self, city_name: str, ghcn_station_id: str, start: date, end: date) -> pd.DataFrame:
-        """Fetch GHCN-Daily max/min temps from NCEI CDO API."""
-        url = (
+        """Fetch GHCN-Daily max/min temps from NCEI CDO API with pagination."""
+        base_url = (
             f"{NCEI_BASE}/data"
             f"?datasetid=GHCND"
             f"&stationid=GHCND:{ghcn_station_id}"
@@ -71,32 +73,55 @@ class NCEILoader:
             f"&units=standard"
             f"&limit=1000"
         )
+        all_results = []
+        offset = 1
         async with aiohttp.ClientSession(headers={"token": self._ncei_key}) as session:
-            async with session.get(url) as resp:
-                resp.raise_for_status()
-                raw = await resp.json()
-        return self._parse_ghcn(raw)
+            while True:
+                url = f"{base_url}&offset={offset}"
+                async with session.get(url) as resp:
+                    resp.raise_for_status()
+                    raw = await resp.json()
+                results = raw.get("results", [])
+                all_results.extend(results)
+                if len(results) < 1000:
+                    break
+                offset += 1000
+        return self._parse_ghcn({"results": all_results})
 
     async def fetch_iem_mos_forecasts(self, iem_station_id: str, start: date, end: date) -> pd.DataFrame:
         """
         Fetch GFS MOS forecast archive from IEM as NWS forecast proxy.
+        Makes one request per month in the date range.
         Verify exact parameter format against https://mesonet.agron.iastate.edu/api/1/
         """
-        url = (
-            f"{IEM_MOS_BASE}"
-            f"?station={iem_station_id}"
-            f"&runtime={start.isoformat()}T12:00:00Z"
-            f"&model=GFS"
-        )
+        frames = []
+        current = start.replace(day=1)
         async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                resp.raise_for_status()
-                raw = await resp.json()
-        return self._parse_iem_mos(raw)
+            while current <= end:
+                url = (
+                    f"{IEM_MOS_BASE}"
+                    f"?station={iem_station_id}"
+                    f"&runtime={current.isoformat()}T12:00:00Z"
+                    f"&model=GFS"
+                )
+                try:
+                    async with session.get(url) as resp:
+                        if resp.status == 200:
+                            raw = await resp.json()
+                            frames.append(self._parse_iem_mos(raw))
+                except Exception as exc:
+                    print(f"[NCEILoader] IEM MOS fetch failed for {iem_station_id} {current}: {exc}")
+                # advance to next month
+                if current.month == 12:
+                    current = current.replace(year=current.year + 1, month=1)
+                else:
+                    current = current.replace(month=current.month + 1)
+        if not frames:
+            return pd.DataFrame(columns=["date", "forecast_high", "forecast_low", "nbm_spread"])
+        return pd.concat(frames, ignore_index=True).drop_duplicates("date").sort_values("date").reset_index(drop=True)
 
     async def build_training_table(self, cities: list, start: date, end: date) -> pd.DataFrame:
         """Build full training dataset for all cities."""
-        from src.weather.city_registry import City
         frames = []
         for city in cities:
             actuals = await self.fetch_actuals(city.name, city.ghcn_station_id, start, end)
