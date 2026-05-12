@@ -1,6 +1,6 @@
-import asyncio
 import logging
-import os
+import re
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
@@ -82,7 +82,7 @@ class WeatherStrategy:
                 try:
                     forecast = await self._noaa.get_forecast(city, target_date)
                 except Exception as exc:
-                    print(f"[WeatherStrategy] Forecast fetch failed for {city.name}: {exc}")
+                    logger.warning(f"[WeatherStrategy] Forecast fetch failed for {city.name}: {exc}")
                     continue
 
                 try:
@@ -92,7 +92,7 @@ class WeatherStrategy:
                         nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread
                     )
                 except Exception as exc:
-                    print(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
+                    logger.warning(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
                     continue
 
                 city_min_edge = thresholds.get(city.name, self._min_edge)
@@ -169,10 +169,9 @@ class WeatherStrategy:
             if market.get("status") != "open":
                 return None
             close_time = market.get("close_time", "")
-            from datetime import timezone as tz
             if close_time:
                 close_dt = datetime.fromisoformat(close_time.replace("Z", "+00:00"))
-                hours_to_close = (close_dt - datetime.now(tz.utc)).total_seconds() / 3600
+                hours_to_close = (close_dt - datetime.now(timezone.utc)).total_seconds() / 3600
             else:
                 hours_to_close = 99
             if hours_to_close < 0:
@@ -192,7 +191,6 @@ class WeatherStrategy:
 
     def _extract_threshold(self, title: str) -> Optional[float]:
         """Extract temperature threshold from market title, e.g. 'Will NYC high exceed 85°F?' → 85.0"""
-        import re
         match = re.search(r"(\d+(?:\.\d+)?)\s*°?\s*F", title)
         return float(match.group(1)) if match else None
 
@@ -207,7 +205,6 @@ class WeatherStrategy:
             print(f"[PAPER] {candidate.city.name} {candidate.direction} "
                   f"edge={candidate.signal.edge:.3f} qty={quantity} @{price_cents}¢")
         else:
-            import uuid
             try:
                 await self._kalshi.place_order(
                     ticker=candidate.market_ticker,

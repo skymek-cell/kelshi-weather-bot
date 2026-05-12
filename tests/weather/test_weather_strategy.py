@@ -195,6 +195,49 @@ async def test_live_mode_calls_kalshi_place_order():
         os.unlink(tmp_path)
 
 
+@pytest.mark.asyncio
+async def test_live_mode_no_order_pricing():
+    """When paper_mode=False with high_no direction, _place_order must call place_order with no_price=40, yes_price=None.
+
+    For high_no direction with market_prob=0.60:
+      yes_price_cents = 60, no_price_cents = 40
+      side = "no", so yes_price=None, no_price=40
+    """
+    nyc = get_city("New York")
+    signal = TradeSignal(should_trade=True, edge=0.15, model_prob=0.40, market_prob=0.60)
+    candidate = WeatherTradeCandidate(
+        city=nyc,
+        target_date=date.today(),
+        direction="high_no",
+        market_ticker="WEATHER-NY-H85",
+        signal=signal,
+        position_size_usd=10.0,
+        model_prob=0.40,
+        market_prob=0.60,
+        corrected_forecast=82.0,
+        threshold=85.0,
+    )
+
+    import tempfile, os
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+        tmp_path = f.name
+
+    try:
+        kalshi_mock = AsyncMock()
+        strategy = make_strategy(kalshi_client=kalshi_mock, db_path=tmp_path, paper_mode=False)
+        await initialize_weather_schema(tmp_path)
+        await strategy._place_order(candidate, bankroll=1000.0)
+
+        kalshi_mock.place_order.assert_called_once()
+        call_kwargs = kalshi_mock.place_order.call_args.kwargs
+        # For a "no" side: no_price=40, yes_price=None
+        assert call_kwargs["side"] == "no"
+        assert call_kwargs["no_price"] == 40
+        assert call_kwargs["yes_price"] is None
+    finally:
+        os.unlink(tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # run_cycle() returns candidates for cities (small subset)
 # ---------------------------------------------------------------------------
