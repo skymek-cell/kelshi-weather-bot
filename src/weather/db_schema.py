@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS position_outcomes (
     actual_outcome INTEGER,
     pnl REAL,
     brier_score REAL,
-    scored_at TEXT NOT NULL
+    scored_at TEXT NOT NULL,
+    UNIQUE(market_ticker)
 );
 
 CREATE TABLE IF NOT EXISTS calibration_stats (
@@ -63,7 +64,8 @@ CREATE TABLE IF NOT EXISTS calibration_stats (
     edge_realization_rate REAL,
     trade_count INTEGER,
     active_min_edge REAL NOT NULL DEFAULT 0.08,
-    threshold_raised_at TEXT
+    threshold_raised_at TEXT,
+    UNIQUE(city, computed_at)
 );
 
 CREATE TABLE IF NOT EXISTS pipeline_metadata (
