@@ -37,18 +37,29 @@ class NCEILoader:
         return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
     def _parse_iem_mos(self, raw: dict) -> pd.DataFrame:
-        """Parse IEM GFS MOS response into a daily forecast high/low DataFrame."""
+        """Parse IEM GFS MOS response into a daily forecast high/low DataFrame.
+
+        IEM returns 3-hourly forecast periods keyed by ftime_utc with a tmp
+        (instantaneous temperature in °F) field. We aggregate to daily high/low
+        by grouping on the local date of each forecast hour.
+        """
         rows = []
         for item in raw.get("data", []):
-            d = pd.to_datetime(item["valid"]).date()
-            rows.append({
-                "date": d,
-                "forecast_high": float(item.get("tmx", item.get("tmp", float("nan")))),
-                "forecast_low": float(item.get("tmn", item.get("tmp", float("nan")))),
-            })
-        df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-        df["nbm_spread"] = df["forecast_high"] - df["forecast_low"]
-        return df
+            ftime = item.get("ftime_utc") or item.get("ftime") or item.get("valid")
+            tmp = item.get("tmp")
+            if ftime is None or tmp is None:
+                continue
+            try:
+                d = pd.to_datetime(ftime).date()
+                rows.append({"date": d, "tmp": float(tmp)})
+            except Exception:
+                continue
+        if not rows:
+            return pd.DataFrame(columns=["date", "forecast_high", "forecast_low", "nbm_spread"])
+        df = pd.DataFrame(rows)
+        daily = df.groupby("date")["tmp"].agg(forecast_high="max", forecast_low="min").reset_index()
+        daily["nbm_spread"] = daily["forecast_high"] - daily["forecast_low"]
+        return daily.sort_values("date").reset_index(drop=True)
 
     def _merge_training_table(self, actuals: pd.DataFrame, forecasts: pd.DataFrame, city: str) -> pd.DataFrame:
         """Join actuals and forecasts; compute error columns and date features."""
