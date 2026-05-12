@@ -10,6 +10,9 @@ from sklearn.preprocessing import LabelEncoder
 
 FEATURE_COLS = ["city_enc", "month", "day_of_week", "horizon_hours", "nws_forecast_temp", "nbm_spread"]
 
+DEFAULT_HIGH_RMSE = 5.0  # conservative fallback before model is trained
+DEFAULT_LOW_RMSE = 4.0
+
 
 class BiasModel:
     """
@@ -83,9 +86,11 @@ class BiasModel:
         df_low = pd.DataFrame(row_low, columns=FEATURE_COLS)
         corrected_high = nws_high + float(self._high_model.predict(df_high)[0])
         corrected_low = nws_low + float(self._low_model.predict(df_low)[0])
-        return corrected_high, corrected_low, self._rmse.get("high", 5.0), self._rmse.get("low", 4.0)
+        return corrected_high, corrected_low, self._rmse.get("high", DEFAULT_HIGH_RMSE), self._rmse.get("low", DEFAULT_LOW_RMSE)
 
     def save(self) -> None:
+        if self._high_model is None:
+            raise RuntimeError("Model not trained. Call train() first.")
         self._model_dir.mkdir(parents=True, exist_ok=True)
         self._high_model.save_model(str(self._model_dir / "weather_bias_high.lgbm"))
         self._low_model.save_model(str(self._model_dir / "weather_bias_low.lgbm"))
