@@ -1,5 +1,7 @@
 import pytest
 import asyncio
+import tempfile
+import os
 from datetime import date, datetime, timezone
 from src.weather.position_scorer import PositionScorer, brier_score
 
@@ -48,3 +50,58 @@ async def test_score_outcome_computes_correct_brier():
     }
     score = brier_score(outcome["model_prob"], outcome["actual_outcome"])
     assert score == pytest.approx((0.75 - 0) ** 2)
+
+
+@pytest.mark.asyncio
+async def test_adapt_thresholds_raises_after_two_bad_weeks():
+    """Integration test: adapt_thresholds actually raises min_edge after 2+ consecutive bad weeks."""
+    import aiosqlite
+    from src.weather.db_schema import initialize_weather_schema
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+        db_path = f.name
+    try:
+        await initialize_weather_schema(db_path)
+        # Seed 3 consecutive weeks of bad Brier scores for "New York"
+        async with aiosqlite.connect(db_path) as db:
+            for i, ts in enumerate(["2026-04-26T00:00:00+00:00", "2026-05-03T00:00:00+00:00", "2026-05-10T00:00:00+00:00"]):
+                await db.execute(
+                    "INSERT INTO calibration_stats (city, computed_at, rolling_brier_score, edge_realization_rate, trade_count, active_min_edge) VALUES (?,?,?,?,?,?)",
+                    ("New York", ts, 0.25, 0.4, 10, 0.08)
+                )
+            await db.commit()
+
+        scorer = PositionScorer(db_path=db_path, kalshi_client=None)
+        changes = await scorer.adapt_thresholds()
+        assert changes["New York"] == pytest.approx(0.11), f"Expected 0.11, got {changes['New York']}"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_adapt_thresholds_no_raise_after_one_bad_week():
+    """Integration test: adapt_thresholds does NOT raise after only 1 bad week."""
+    import aiosqlite
+    from src.weather.db_schema import initialize_weather_schema
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+        db_path = f.name
+    try:
+        await initialize_weather_schema(db_path)
+        async with aiosqlite.connect(db_path) as db:
+            # 1 bad week, 1 good week before it
+            await db.execute(
+                "INSERT INTO calibration_stats (city, computed_at, rolling_brier_score, edge_realization_rate, trade_count, active_min_edge) VALUES (?,?,?,?,?,?)",
+                ("New York", "2026-05-03T00:00:00+00:00", 0.15, 0.6, 10, 0.08)
+            )
+            await db.execute(
+                "INSERT INTO calibration_stats (city, computed_at, rolling_brier_score, edge_realization_rate, trade_count, active_min_edge) VALUES (?,?,?,?,?,?)",
+                ("New York", "2026-05-10T00:00:00+00:00", 0.25, 0.4, 10, 0.08)
+            )
+            await db.commit()
+
+        scorer = PositionScorer(db_path=db_path, kalshi_client=None)
+        changes = await scorer.adapt_thresholds()
+        assert changes["New York"] == pytest.approx(0.08), f"Expected 0.08, got {changes['New York']}"
+    finally:
+        os.unlink(db_path)

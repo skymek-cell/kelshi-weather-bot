@@ -37,39 +37,39 @@ class PositionScorer:
                 (target_date.isoformat(),)
             )).fetchall()
 
-        for pos in open_positions:
-            ticker = pos["market_ticker"]
-            try:
-                market_resp = await self._kalshi.get_market(ticker)
-                market = market_resp.get("market", {})
-                if market.get("status") not in ("finalized", "settled"):
-                    continue
+        async with aiosqlite.connect(self._db_path) as db:
+            for pos in open_positions:
+                ticker = pos["market_ticker"]
+                try:
+                    market_resp = await self._kalshi.get_market(ticker)
+                    market = market_resp.get("market", {})
+                    if market.get("status") not in ("finalized", "settled"):
+                        continue
 
-                result_val = market.get("result", "")
-                actual_outcome = 1 if result_val == "yes" else 0
-                model_prob = pos["model_prob"]
-                score = brier_score(model_prob, actual_outcome)
-                side = "yes" if "yes" in pos["direction"] else "no"
-                entry_cents = pos["entry_price_cents"] or 0
-                pnl = (100 - entry_cents) / 100.0 * pos["quantity"] if actual_outcome == (1 if side == "yes" else 0) else -entry_cents / 100.0 * pos["quantity"]
+                    result_val = market.get("result", "")
+                    actual_outcome = 1 if result_val == "yes" else 0
+                    model_prob = pos["model_prob"]
+                    score = brier_score(model_prob, actual_outcome)
+                    side = "yes" if "yes" in pos["direction"] else "no"
+                    entry_cents = pos["entry_price_cents"] or 0
+                    pnl = (100 - entry_cents) / 100.0 * pos["quantity"] if actual_outcome == (1 if side == "yes" else 0) else -entry_cents / 100.0 * pos["quantity"]
 
-                row = {
-                    "weather_position_id": pos["id"],
-                    "city": pos["city"],
-                    "date": target_date.isoformat(),
-                    "direction": pos["direction"],
-                    "market_ticker": ticker,
-                    "market_prob": pos["market_prob"],
-                    "model_prob": model_prob,
-                    "edge": pos["edge"],
-                    "actual_outcome": actual_outcome,
-                    "pnl": pnl,
-                    "brier_score": score,
-                    "scored_at": now,
-                }
-                results.append(row)
+                    row = {
+                        "weather_position_id": pos["id"],
+                        "city": pos["city"],
+                        "date": target_date.isoformat(),
+                        "direction": pos["direction"],
+                        "market_ticker": ticker,
+                        "market_prob": pos["market_prob"],
+                        "model_prob": model_prob,
+                        "edge": pos["edge"],
+                        "actual_outcome": actual_outcome,
+                        "pnl": pnl,
+                        "brier_score": score,
+                        "scored_at": now,
+                    }
+                    results.append(row)
 
-                async with aiosqlite.connect(self._db_path) as db:
                     await db.execute(
                         """INSERT OR IGNORE INTO position_outcomes
                            (weather_position_id, city, date, direction, market_ticker,
@@ -82,14 +82,15 @@ class PositionScorer:
                     await db.execute(
                         "UPDATE weather_positions SET status='closed' WHERE id=?", (pos["id"],)
                     )
-                    await db.commit()
-            except Exception as exc:
-                print(f"[PositionScorer] Error scoring {ticker}: {exc}")
+                except Exception as exc:
+                    print(f"[PositionScorer] Error scoring {ticker}: {exc}")
+            await db.commit()
 
         await self._update_calibration_stats()
         return results
 
     async def _update_calibration_stats(self) -> None:
+        await initialize_weather_schema(self._db_path)
         now = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as db:
             db.row_factory = aiosqlite.Row
@@ -98,7 +99,7 @@ class PositionScorer:
             for city_row in cities:
                 city = city_row[0]
                 rows = await (await db.execute(
-                    "SELECT model_prob, actual_outcome, edge, (CAST(model_prob*10 AS INT)*10 >= actual_outcome*100) as realized "
+                    "SELECT model_prob, actual_outcome, edge "
                     "FROM position_outcomes WHERE city=? ORDER BY scored_at DESC LIMIT ?",
                     (city, BRIER_LOOKBACK)
                 )).fetchall()
@@ -137,23 +138,35 @@ class PositionScorer:
 
     async def adapt_thresholds(self) -> dict:
         """Auto-raise per-city min_edge when rolling Brier exceeds threshold for 2+ weeks."""
+        await initialize_weather_schema(self._db_path)
         async with aiosqlite.connect(self._db_path) as db:
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
-                "SELECT city, rolling_brier_score, active_min_edge, threshold_raised_at, computed_at "
-                "FROM calibration_stats ORDER BY computed_at DESC"
+                "SELECT city, rolling_brier_score, active_min_edge, threshold_raised_at "
+                "FROM calibration_stats ORDER BY city, computed_at DESC"
             )).fetchall()
 
-        city_stats: dict = {}
+        # Group rows by city (already ordered most-recent first per city)
+        city_rows: dict[str, list] = {}
         for row in rows:
-            city = row["city"]
-            if city not in city_stats:
-                city_stats[city] = {
-                    "rolling_brier": row["rolling_brier_score"],
-                    "current_min_edge": row["active_min_edge"],
-                    "weeks_above_threshold": 0,
-                    "threshold_raised_at": row["threshold_raised_at"],
-                }
+            city_rows.setdefault(row["city"], []).append(row)
+
+        city_stats: dict = {}
+        for city, city_history in city_rows.items():
+            latest = city_history[0]
+            # Count consecutive weeks above threshold from most recent backward
+            streak = 0
+            for r in city_history:
+                if r["rolling_brier_score"] > BRIER_THRESHOLD:
+                    streak += 1
+                else:
+                    break
+            city_stats[city] = {
+                "rolling_brier": latest["rolling_brier_score"],
+                "current_min_edge": latest["active_min_edge"],
+                "weeks_above_threshold": streak,
+                "threshold_raised_at": latest["threshold_raised_at"],
+            }
 
         changes = self._compute_threshold_adjustments(city_stats, BRIER_THRESHOLD, THRESHOLD_STEP)
         now = datetime.now(timezone.utc).isoformat()
