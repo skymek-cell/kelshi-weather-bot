@@ -1,0 +1,223 @@
+import asyncio
+import os
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from typing import List, Optional
+
+import aiosqlite
+
+from src.clients.kalshi_client import KalshiClient
+from src.weather.bias_model import BiasModel
+from src.weather.city_registry import CITIES, City
+from src.weather.db_schema import initialize_weather_schema
+from src.weather.edge_calculator import TradeSignal, compute_model_prob
+from src.weather.kelly_sizer import kelly_size
+from src.weather.noaa_client import NOAAClient
+
+DB_PATH = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
+
+
+@dataclass
+class WeatherTradeCandidate:
+    city: City
+    target_date: date
+    direction: str        # 'high_yes', 'high_no', 'low_yes', 'low_no'
+    market_ticker: str
+    signal: TradeSignal
+    position_size_usd: float
+    model_prob: float
+    market_prob: float
+    corrected_forecast: float
+    threshold: float
+
+
+class WeatherStrategy:
+    def __init__(
+        self,
+        kalshi_client: KalshiClient,
+        live: bool = False,
+        min_edge: float = float(os.getenv("WEATHER_MIN_EDGE", "0.08")),
+        kelly_fraction: float = float(os.getenv("WEATHER_KELLY_FRACTION", "0.5")),
+        max_market_pct: float = float(os.getenv("WEATHER_MAX_MARKET_PCT", "0.05")),
+        min_order_usd: float = float(os.getenv("WEATHER_MIN_ORDER_USD", "5.0")),
+        model_dir: str = "models",
+        db_path: str = DB_PATH,
+    ):
+        self._kalshi = kalshi_client
+        self._live = live
+        self._min_edge = min_edge
+        self._kelly_fraction = kelly_fraction
+        self._max_market_pct = max_market_pct
+        self._min_order_usd = min_order_usd
+        self._db_path = db_path
+        self._noaa = NOAAClient(db_path=db_path)
+        self._bias_model = BiasModel(model_dir=model_dir)
+        self._bias_model.load()
+
+    async def _get_bankroll(self) -> float:
+        balance = await self._kalshi.get_balance()
+        return balance.get("balance", 0) / 100.0
+
+    async def _get_active_thresholds(self) -> dict[str, float]:
+        """Returns per-city min_edge overrides from calibration_stats."""
+        async with aiosqlite.connect(self._db_path) as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT city, active_min_edge FROM calibration_stats "
+                "WHERE computed_at = (SELECT MAX(computed_at) FROM calibration_stats WHERE city=calibration_stats.city)"
+            )).fetchall()
+        return {row["city"]: row["active_min_edge"] for row in rows}
+
+    async def run_cycle(self) -> List[WeatherTradeCandidate]:
+        """One trading cycle: fetch forecasts, compute signals, execute trades."""
+        await initialize_weather_schema(self._db_path)
+        bankroll = await self._get_bankroll()
+        thresholds = await self._get_active_thresholds()
+        candidates = []
+        today = date.today()
+
+        for city in CITIES:
+            try:
+                forecast = await self._noaa.get_forecast(city, today)
+            except Exception as exc:
+                print(f"[WeatherStrategy] Forecast fetch failed for {city.name}: {exc}")
+                continue
+
+            try:
+                c_high, c_low, rmse_high, rmse_low = self._bias_model.predict(
+                    city=city.name, month=today.month, day_of_week=today.weekday(),
+                    horizon_hours=24, nws_high=forecast.forecast_high,
+                    nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread
+                )
+            except Exception as exc:
+                print(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
+                continue
+
+            city_min_edge = thresholds.get(city.name, self._min_edge)
+
+            for direction, corrected, rmse in [
+                ("high_yes", c_high, rmse_high), ("high_no", c_high, rmse_high),
+                ("low_yes", c_low, rmse_low), ("low_no", c_low, rmse_low),
+            ]:
+                ticker = await self._resolve_kalshi_ticker(city, today, direction)
+                if not ticker:
+                    continue
+                market_data = await self._get_market_data(ticker)
+                if not market_data:
+                    continue
+                market_prob = market_data.get("yes_price", 50) / 100.0
+                threshold = market_data.get("threshold_temp", corrected)
+
+                side = direction.split("_")[1].upper()
+                model_prob = compute_model_prob(corrected, rmse, threshold, side)
+                signal = TradeSignal.evaluate(
+                    model_prob=model_prob, market_prob=market_prob,
+                    min_edge=city_min_edge,
+                    open_interest_usd=market_data.get("volume", 0) / 100.0,
+                    market_closes_within_hours=market_data.get("hours_to_close", 99),
+                )
+
+                if not signal.should_trade:
+                    continue
+
+                size = kelly_size(
+                    edge=abs(signal.edge), payout=1.0, bankroll=bankroll,
+                    kelly_fraction=self._kelly_fraction,
+                    max_market_pct=self._max_market_pct,
+                    min_order_usd=self._min_order_usd,
+                )
+                if size == 0.0:
+                    continue
+
+                candidate = WeatherTradeCandidate(
+                    city=city, target_date=today, direction=direction,
+                    market_ticker=ticker, signal=signal,
+                    position_size_usd=size, model_prob=model_prob,
+                    market_prob=market_prob, corrected_forecast=corrected,
+                    threshold=threshold,
+                )
+                candidates.append(candidate)
+                await self._place_order(candidate, bankroll)
+
+        return candidates
+
+    async def _resolve_kalshi_ticker(self, city: City, target_date: date, direction: str) -> Optional[str]:
+        """
+        Look up the Kalshi market ticker for this city/date/direction.
+        The exact ticker format must be confirmed against the live Kalshi API.
+        This implementation searches markets by event_ticker prefix.
+        """
+        try:
+            markets = await self._kalshi.get_markets(event_ticker=f"WEATHER-{city.kalshi_prefix}")
+            date_str = target_date.strftime("%y%b%d").upper()
+            target = "H" if "high" in direction else "L"
+            for m in markets.get("markets", []):
+                ticker = m.get("ticker", "")
+                if date_str in ticker and target in ticker:
+                    return ticker
+        except Exception:
+            pass
+        return None
+
+    async def _get_market_data(self, ticker: str) -> Optional[dict]:
+        try:
+            resp = await self._kalshi.get_market(ticker)
+            market = resp.get("market", {})
+            if market.get("status") != "open":
+                return None
+            close_time = market.get("close_time", "")
+            from datetime import timezone as tz
+            if close_time:
+                close_dt = datetime.fromisoformat(close_time.replace("Z", "+00:00"))
+                hours_to_close = (close_dt - datetime.now(tz.utc)).total_seconds() / 3600
+            else:
+                hours_to_close = 99
+            return {
+                "yes_price": market.get("yes_bid", 50),
+                "volume": market.get("volume", 0),
+                "hours_to_close": hours_to_close,
+                "threshold_temp": self._extract_threshold(market.get("title", "")),
+            }
+        except Exception:
+            return None
+
+    def _extract_threshold(self, title: str) -> float:
+        """Extract temperature threshold from market title, e.g. 'Will NYC high exceed 85°F?' → 85.0"""
+        import re
+        match = re.search(r"(\d+(?:\.\d+)?)\s*°?\s*F", title)
+        return float(match.group(1)) if match else 0.0
+
+    async def _place_order(self, candidate: WeatherTradeCandidate, bankroll: float) -> None:
+        quantity = max(1, int(candidate.position_size_usd))
+        side = "yes" if "yes" in candidate.direction else "no"
+        price_cents = int(candidate.market_prob * 100)
+
+        if not self._live:
+            print(f"[PAPER] {candidate.city.name} {candidate.direction} "
+                  f"edge={candidate.signal.edge:.3f} qty={quantity} @{price_cents}¢")
+        else:
+            import uuid
+            await self._kalshi.place_order(
+                ticker=candidate.market_ticker,
+                client_order_id=str(uuid.uuid4()),
+                side=side, action="buy", count=quantity,
+                type_="limit",
+                yes_price=price_cents if side == "yes" else None,
+                no_price=price_cents if side == "no" else None,
+            )
+
+        await self._log_position(candidate, quantity, price_cents)
+
+    async def _log_position(self, candidate: WeatherTradeCandidate, quantity: int, price_cents: int) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self._db_path) as db:
+            await db.execute(
+                """INSERT OR IGNORE INTO weather_positions
+                   (city, target_date, direction, market_ticker, model_prob, market_prob,
+                    edge, quantity, entry_price_cents, placed_at, live)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (candidate.city.name, candidate.target_date.isoformat(), candidate.direction,
+                 candidate.market_ticker, candidate.model_prob, candidate.market_prob,
+                 candidate.signal.edge, quantity, price_cents, now, int(self._live))
+            )
+            await db.commit()
