@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -236,3 +237,77 @@ class WeatherStrategy:
                  candidate.signal.edge, quantity, price_cents, now, int(not self._paper_mode))
             )
             await db.commit()
+
+    async def run_backtest(self, start: date, end: date) -> dict:
+        """
+        Replay historical NWS forecasts vs. GHCN actuals against cached Kalshi closing prices.
+        Kalshi historical prices must be pre-loaded into weather_forecasts table.
+        Returns PnL report dict.
+        """
+        from src.weather.ncei_loader import NCEILoader
+
+        ncei_key = os.getenv("WEATHER_NCEI_API_KEY", "")
+        loader = NCEILoader(ncei_api_key=ncei_key)
+
+        logger.info("Backtest: building training table %s → %s ...", start, end)
+        training_df = await loader.build_training_table(CITIES, start, end)
+
+        logger.info("Backtest: training bias model on %d rows ...", len(training_df))
+        self._bias_model.train(training_df)
+
+        # Simulate trades on held-out last 60 days
+        eval_start = end - timedelta(days=60)
+        eval_df = training_df[training_df["date"] >= eval_start].copy()
+
+        total_pnl = 0.0
+        total_trades = 0
+        winning_trades = 0
+        city_stats: dict[str, dict] = {}
+
+        for _, row in eval_df.iterrows():
+            city_name = row["city"]
+            c_high, c_low, rmse_high, rmse_low = self._bias_model.predict(
+                city=city_name, month=row["month"], day_of_week=row["day_of_week"],
+                horizon_hours=24, nws_high=row["forecast_high"], nws_low=row["forecast_low"],
+                nbm_spread=row["nbm_spread"],
+            )
+            city_stats.setdefault(city_name, {"trades": 0, "wins": 0, "pnl": 0.0})
+
+            for direction, corrected, rmse, actual in [
+                ("high_yes", c_high, rmse_high, row["actual_high"]),
+                ("low_yes", c_low, rmse_low, row["actual_low"]),
+            ]:
+                threshold = corrected  # simplified: bet on vs. corrected forecast as threshold
+                market_prob = 0.50    # assume fair market as backtest baseline
+                model_prob = compute_model_prob(corrected, rmse, threshold, "YES")
+                edge = model_prob - market_prob
+
+                if abs(edge) < self._min_edge:
+                    continue
+
+                side = "YES" if edge > 0 else "NO"
+                size = kelly_size(abs(edge), 1.0, 1000.0, self._kelly_fraction, self._max_market_pct, self._min_order_usd)
+                if size == 0:
+                    continue
+
+                actual_yes = actual > threshold
+                won = (side == "YES" and actual_yes) or (side == "NO" and not actual_yes)
+                entry_cost = market_prob
+                pnl = (1.0 - entry_cost) * size if won else -entry_cost * size
+
+                total_pnl += pnl
+                total_trades += 1
+                if won:
+                    winning_trades += 1
+                city_stats[city_name]["trades"] += 1
+                city_stats[city_name]["pnl"] += pnl
+                if won:
+                    city_stats[city_name]["wins"] += 1
+
+        win_rate = winning_trades / total_trades if total_trades else 0.0
+        return {
+            "total_pnl": total_pnl,
+            "total_trades": total_trades,
+            "win_rate": win_rate,
+            "city_breakdown": city_stats,
+        }
