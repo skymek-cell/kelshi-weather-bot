@@ -1,8 +1,11 @@
 import asyncio
+import logging
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
+
+logger = logging.getLogger(__name__)
 
 import aiosqlite
 
@@ -13,8 +16,6 @@ from src.weather.db_schema import initialize_weather_schema
 from src.weather.edge_calculator import TradeSignal, compute_model_prob
 from src.weather.kelly_sizer import kelly_size
 from src.weather.noaa_client import NOAAClient
-
-DB_PATH = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
 
 
 @dataclass
@@ -154,10 +155,11 @@ class WeatherStrategy:
             target = "H" if "high" in direction else "L"
             for m in markets.get("markets", []):
                 ticker = m.get("ticker", "")
-                if date_str in ticker and target in ticker:
+                parts = ticker.split("-")
+                if date_str in ticker and parts and parts[-1].startswith(target):
                     return ticker
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("_resolve_kalshi_ticker failed for %s/%s: %s", city.name, direction, e)
         return None
 
     async def _get_market_data(self, ticker: str) -> Optional[dict]:
@@ -173,39 +175,54 @@ class WeatherStrategy:
                 hours_to_close = (close_dt - datetime.now(tz.utc)).total_seconds() / 3600
             else:
                 hours_to_close = 99
+            if hours_to_close < 0:
+                return None
+            threshold_temp = self._extract_threshold(market.get("title", ""))
+            if threshold_temp is None:
+                return None
             return {
                 "yes_price": market.get("yes_bid", 50),
                 "volume": market.get("volume", 0),
                 "hours_to_close": hours_to_close,
-                "threshold_temp": self._extract_threshold(market.get("title", "")),
+                "threshold_temp": threshold_temp,
             }
-        except Exception:
+        except Exception as e:
+            logger.debug("_get_market_data failed for %s: %s", ticker, e)
             return None
 
-    def _extract_threshold(self, title: str) -> float:
+    def _extract_threshold(self, title: str) -> Optional[float]:
         """Extract temperature threshold from market title, e.g. 'Will NYC high exceed 85°F?' → 85.0"""
         import re
         match = re.search(r"(\d+(?:\.\d+)?)\s*°?\s*F", title)
-        return float(match.group(1)) if match else 0.0
+        return float(match.group(1)) if match else None
 
     async def _place_order(self, candidate: WeatherTradeCandidate, bankroll: float) -> None:
         quantity = max(1, int(candidate.position_size_usd))
         side = "yes" if "yes" in candidate.direction else "no"
-        price_cents = int(candidate.market_prob * 100)
+        yes_price_cents = int(candidate.market_prob * 100)
+        no_price_cents = 100 - yes_price_cents
+        price_cents = yes_price_cents if side == "yes" else no_price_cents
 
         if self._paper_mode:
             print(f"[PAPER] {candidate.city.name} {candidate.direction} "
                   f"edge={candidate.signal.edge:.3f} qty={quantity} @{price_cents}¢")
         else:
             import uuid
-            await self._kalshi.place_order(
-                ticker=candidate.market_ticker,
-                client_order_id=str(uuid.uuid4()),
-                side=side, action="buy", count=quantity,
-                type_="limit",
-                yes_price=price_cents if side == "yes" else None,
-                no_price=price_cents if side == "no" else None,
-            )
+            try:
+                await self._kalshi.place_order(
+                    ticker=candidate.market_ticker,
+                    client_order_id=str(uuid.uuid4()),
+                    side=side, action="buy", count=quantity,
+                    type_="limit",
+                    yes_price=yes_price_cents if side == "yes" else None,
+                    no_price=no_price_cents if side == "no" else None,
+                )
+            except Exception as e:
+                logger.error(
+                    "_place_order failed for %s/%s: %s",
+                    candidate.city.name, candidate.direction, e,
+                )
+                return
 
         await self._log_position(candidate, quantity, price_cents)
 

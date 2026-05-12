@@ -48,14 +48,19 @@ def test_extract_threshold_parses_decimal_fahrenheit():
     assert strategy._extract_threshold("Will temp exceed 72.5°F?") == 72.5
 
 
-def test_extract_threshold_returns_zero_for_unparseable():
+def test_extract_threshold_returns_none_for_unparseable():
     strategy = make_strategy()
-    assert strategy._extract_threshold("Will it rain tomorrow?") == 0.0
+    assert strategy._extract_threshold("Will it rain tomorrow?") is None
 
 
-def test_extract_threshold_returns_zero_for_empty_string():
+def test_extract_threshold_returns_none_for_empty_string():
     strategy = make_strategy()
-    assert strategy._extract_threshold("") == 0.0
+    assert strategy._extract_threshold("") is None
+
+
+def test_extract_threshold_returns_none_for_no_temperature():
+    strategy = make_strategy()
+    assert strategy._extract_threshold("Will NYC win the Super Bowl?") is None
 
 
 # ---------------------------------------------------------------------------
@@ -150,9 +155,13 @@ async def test_paper_mode_prints_paper_tag_and_skips_order(capsys):
 
 @pytest.mark.asyncio
 async def test_live_mode_calls_kalshi_place_order():
-    """When paper_mode=False, _place_order must call kalshi_client.place_order."""
+    """When paper_mode=False, _place_order must call kalshi_client.place_order with correct prices.
+
+    For high_yes direction with market_prob=0.60:
+      yes_price_cents = 60, no_price_cents = 40
+    """
     nyc = get_city("New York")
-    signal = TradeSignal(should_trade=True, edge=0.15, model_prob=0.65, market_prob=0.50)
+    signal = TradeSignal(should_trade=True, edge=0.15, model_prob=0.75, market_prob=0.60)
     candidate = WeatherTradeCandidate(
         city=nyc,
         target_date=date.today(),
@@ -160,8 +169,8 @@ async def test_live_mode_calls_kalshi_place_order():
         market_ticker="WEATHER-NY-H85",
         signal=signal,
         position_size_usd=10.0,
-        model_prob=0.65,
-        market_prob=0.50,
+        model_prob=0.75,
+        market_prob=0.60,
         corrected_forecast=87.0,
         threshold=85.0,
     )
@@ -177,6 +186,11 @@ async def test_live_mode_calls_kalshi_place_order():
         await strategy._place_order(candidate, bankroll=1000.0)
 
         kalshi_mock.place_order.assert_called_once()
+        call_kwargs = kalshi_mock.place_order.call_args.kwargs
+        # For a "yes" side: yes_price=60, no_price=None
+        assert call_kwargs["side"] == "yes"
+        assert call_kwargs["yes_price"] == 60
+        assert call_kwargs["no_price"] is None
     finally:
         os.unlink(tmp_path)
 
