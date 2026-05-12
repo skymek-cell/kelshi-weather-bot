@@ -1,7 +1,7 @@
 import asyncio
 import os
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 import aiosqlite
@@ -34,25 +34,25 @@ class WeatherTradeCandidate:
 class WeatherStrategy:
     def __init__(
         self,
-        kalshi_client: KalshiClient,
-        live: bool = False,
-        min_edge: float = float(os.getenv("WEATHER_MIN_EDGE", "0.08")),
-        kelly_fraction: float = float(os.getenv("WEATHER_KELLY_FRACTION", "0.5")),
-        max_market_pct: float = float(os.getenv("WEATHER_MAX_MARKET_PCT", "0.05")),
-        min_order_usd: float = float(os.getenv("WEATHER_MIN_ORDER_USD", "5.0")),
-        model_dir: str = "models",
-        db_path: str = DB_PATH,
-    ):
-        self._kalshi = kalshi_client
-        self._live = live
-        self._min_edge = min_edge
-        self._kelly_fraction = kelly_fraction
-        self._max_market_pct = max_market_pct
-        self._min_order_usd = min_order_usd
+        db_path: str,
+        kalshi_client,
+        noaa_client: NOAAClient,
+        bias_model: BiasModel,
+        paper_mode: bool = True,
+        min_edge: float = 0.08,
+        max_market_pct: float = 0.05,
+        kelly_fraction: float = 0.5,
+        min_order_usd: float = 5.0,
+    ) -> None:
         self._db_path = db_path
-        self._noaa = NOAAClient(db_path=db_path)
-        self._bias_model = BiasModel(model_dir=model_dir)
-        self._bias_model.load()
+        self._kalshi = kalshi_client
+        self._noaa = noaa_client
+        self._bias_model = bias_model
+        self._paper_mode = paper_mode
+        self._min_edge = min_edge
+        self._max_market_pct = max_market_pct
+        self._kelly_fraction = kelly_fraction
+        self._min_order_usd = min_order_usd
 
     async def _get_bankroll(self) -> float:
         balance = await self._kalshi.get_balance()
@@ -74,70 +74,71 @@ class WeatherStrategy:
         bankroll = await self._get_bankroll()
         thresholds = await self._get_active_thresholds()
         candidates = []
-        today = date.today()
+        dates = [date.today(), date.today() + timedelta(days=1)]
 
-        for city in CITIES:
-            try:
-                forecast = await self._noaa.get_forecast(city, today)
-            except Exception as exc:
-                print(f"[WeatherStrategy] Forecast fetch failed for {city.name}: {exc}")
-                continue
-
-            try:
-                c_high, c_low, rmse_high, rmse_low = self._bias_model.predict(
-                    city=city.name, month=today.month, day_of_week=today.weekday(),
-                    horizon_hours=24, nws_high=forecast.forecast_high,
-                    nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread
-                )
-            except Exception as exc:
-                print(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
-                continue
-
-            city_min_edge = thresholds.get(city.name, self._min_edge)
-
-            for direction, corrected, rmse in [
-                ("high_yes", c_high, rmse_high), ("high_no", c_high, rmse_high),
-                ("low_yes", c_low, rmse_low), ("low_no", c_low, rmse_low),
-            ]:
-                ticker = await self._resolve_kalshi_ticker(city, today, direction)
-                if not ticker:
-                    continue
-                market_data = await self._get_market_data(ticker)
-                if not market_data:
-                    continue
-                market_prob = market_data.get("yes_price", 50) / 100.0
-                threshold = market_data.get("threshold_temp", corrected)
-
-                side = direction.split("_")[1].upper()
-                model_prob = compute_model_prob(corrected, rmse, threshold, side)
-                signal = TradeSignal.evaluate(
-                    model_prob=model_prob, market_prob=market_prob,
-                    min_edge=city_min_edge,
-                    open_interest_usd=market_data.get("volume", 0) / 100.0,
-                    market_closes_within_hours=market_data.get("hours_to_close", 99),
-                )
-
-                if not signal.should_trade:
+        for target_date in dates:
+            for city in CITIES:
+                try:
+                    forecast = await self._noaa.get_forecast(city, target_date)
+                except Exception as exc:
+                    print(f"[WeatherStrategy] Forecast fetch failed for {city.name}: {exc}")
                     continue
 
-                size = kelly_size(
-                    edge=abs(signal.edge), payout=1.0, bankroll=bankroll,
-                    kelly_fraction=self._kelly_fraction,
-                    max_market_pct=self._max_market_pct,
-                    min_order_usd=self._min_order_usd,
-                )
-                if size == 0.0:
+                try:
+                    c_high, c_low, rmse_high, rmse_low = self._bias_model.predict(
+                        city=city.name, month=target_date.month, day_of_week=target_date.weekday(),
+                        horizon_hours=24, nws_high=forecast.forecast_high,
+                        nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread
+                    )
+                except Exception as exc:
+                    print(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
                     continue
 
-                candidate = WeatherTradeCandidate(
-                    city=city, target_date=today, direction=direction,
-                    market_ticker=ticker, signal=signal,
-                    position_size_usd=size, model_prob=model_prob,
-                    market_prob=market_prob, corrected_forecast=corrected,
-                    threshold=threshold,
-                )
-                candidates.append(candidate)
-                await self._place_order(candidate, bankroll)
+                city_min_edge = thresholds.get(city.name, self._min_edge)
+
+                for direction, corrected, rmse in [
+                    ("high_yes", c_high, rmse_high), ("high_no", c_high, rmse_high),
+                    ("low_yes", c_low, rmse_low), ("low_no", c_low, rmse_low),
+                ]:
+                    ticker = await self._resolve_kalshi_ticker(city, target_date, direction)
+                    if not ticker:
+                        continue
+                    market_data = await self._get_market_data(ticker)
+                    if not market_data:
+                        continue
+                    market_prob = market_data.get("yes_price", 50) / 100.0
+                    threshold = market_data.get("threshold_temp", corrected)
+
+                    side = direction.split("_")[1].upper()
+                    model_prob = compute_model_prob(corrected, rmse, threshold, side)
+                    signal = TradeSignal.evaluate(
+                        model_prob=model_prob, market_prob=market_prob,
+                        min_edge=city_min_edge,
+                        open_interest_usd=market_data.get("volume", 0) / 100.0,
+                        market_closes_within_hours=market_data.get("hours_to_close", 99),
+                    )
+
+                    if not signal.should_trade:
+                        continue
+
+                    size = kelly_size(
+                        edge=abs(signal.edge), payout=1.0, bankroll=bankroll,
+                        kelly_fraction=self._kelly_fraction,
+                        max_market_pct=self._max_market_pct,
+                        min_order_usd=self._min_order_usd,
+                    )
+                    if size == 0.0:
+                        continue
+
+                    candidate = WeatherTradeCandidate(
+                        city=city, target_date=target_date, direction=direction,
+                        market_ticker=ticker, signal=signal,
+                        position_size_usd=size, model_prob=model_prob,
+                        market_prob=market_prob, corrected_forecast=corrected,
+                        threshold=threshold,
+                    )
+                    candidates.append(candidate)
+                    await self._place_order(candidate, bankroll)
 
         return candidates
 
@@ -192,7 +193,7 @@ class WeatherStrategy:
         side = "yes" if "yes" in candidate.direction else "no"
         price_cents = int(candidate.market_prob * 100)
 
-        if not self._live:
+        if self._paper_mode:
             print(f"[PAPER] {candidate.city.name} {candidate.direction} "
                   f"edge={candidate.signal.edge:.3f} qty={quantity} @{price_cents}¢")
         else:
@@ -218,6 +219,6 @@ class WeatherStrategy:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (candidate.city.name, candidate.target_date.isoformat(), candidate.direction,
                  candidate.market_ticker, candidate.model_prob, candidate.market_prob,
-                 candidate.signal.edge, quantity, price_cents, now, int(self._live))
+                 candidate.signal.edge, quantity, price_cents, now, int(not self._paper_mode))
             )
             await db.commit()
