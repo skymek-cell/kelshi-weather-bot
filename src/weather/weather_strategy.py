@@ -58,6 +58,8 @@ class WeatherStrategy:
         self._min_order_usd = min_order_usd
 
     async def _get_bankroll(self) -> float:
+        if self._paper_mode:
+            return 1_000.0  # simulated paper trading bankroll
         balance = await self._kalshi.get_balance()
         return balance.get("balance", 0) / 100.0
 
@@ -114,10 +116,12 @@ class WeatherStrategy:
                     for side in ("YES", "NO"):
                         direction = f"{dim.lower()}_{side.lower()}"
                         model_prob = compute_model_prob(corrected, rmse, threshold, side)
+                        volume_usd = market_data.get("volume", 0) / 100.0
                         signal = TradeSignal.evaluate(
                             model_prob=model_prob, market_prob=market_prob,
                             min_edge=city_min_edge,
-                            open_interest_usd=market_data.get("volume", 0) / 100.0,
+                            # In paper mode bypass liquidity gate so illiquid markets still get evaluated
+                            open_interest_usd=volume_usd if not self._paper_mode else 1_000.0,
                             market_closes_within_hours=market_data.get("hours_to_close", 99),
                         )
 
@@ -175,7 +179,7 @@ class WeatherStrategy:
         try:
             resp = await self._kalshi.get_market(ticker)
             market = resp.get("market", {})
-            if market.get("status") != "open":
+            if market.get("status") not in ("open", "active"):
                 return None
             close_time = market.get("close_time", "")
             if close_time:
@@ -191,7 +195,7 @@ class WeatherStrategy:
             yes_bid = market.get("yes_bid") or market.get("yes_ask") or 50
             return {
                 "yes_price": yes_bid,
-                "volume": market.get("volume", 0),
+                "volume": market.get("volume") or 0,
                 "hours_to_close": hours_to_close,
                 "threshold_temp": threshold_temp,
             }

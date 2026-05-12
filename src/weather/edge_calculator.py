@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from scipy.stats import norm
 
 MIN_LIQUIDITY_USD = 500
-MAX_HOURS_TO_CLOSE = 24
+MAX_HOURS_TO_CLOSE = 48
 
 
 def compute_model_prob(corrected_forecast: float, rmse: float, threshold: float, direction: str) -> float:
