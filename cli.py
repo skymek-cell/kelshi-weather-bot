@@ -24,6 +24,10 @@ from pathlib import Path
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Start the trading bot (disciplined mode by default)."""
+    if getattr(args, "weather", False):
+        cmd_run_weather(args)
+        return
+
     from src.utils.logging_setup import setup_logging
 
     log_level = getattr(args, "log_level", "INFO")
@@ -508,6 +512,172 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     print("=" * 56)
 
 
+def _make_weather_strategy(db_path: str, paper_mode: bool = True):
+    """Construct a WeatherStrategy with all required dependencies."""
+    from src.clients.kalshi_client import KalshiClient
+    from src.weather.weather_strategy import WeatherStrategy
+    from src.weather.noaa_client import NOAAClient
+    from src.weather.bias_model import BiasModel
+    client = KalshiClient()
+    noaa = NOAAClient(db_path=db_path)
+    bias = BiasModel()
+    try:
+        bias.load()
+    except Exception:
+        pass  # model not yet trained; train-weather-model must be run first
+    return client, WeatherStrategy(
+        db_path=db_path,
+        kalshi_client=client,
+        noaa_client=noaa,
+        bias_model=bias,
+        paper_mode=paper_mode,
+    )
+
+
+def cmd_run_weather(args) -> None:
+    """Run the weather trading strategy."""
+    paper_mode = not getattr(args, "live", False) or getattr(args, "paper", False)
+    interval = getattr(args, "interval", 7200)
+    loop = getattr(args, "loop", False)
+    db_path = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
+
+    async def _run_once():
+        client, strategy = _make_weather_strategy(db_path, paper_mode=paper_mode)
+        try:
+            candidates = await strategy.run_cycle()
+            print(f"[WeatherStrategy] Cycle complete — {len(candidates)} signals.")
+        finally:
+            await client.close()
+
+    async def _run_forever():
+        cycle = 0
+        while True:
+            cycle += 1
+            print(f"\n──── Weather Cycle {cycle} ────")
+            await _run_once()
+            print(f"Sleeping {interval}s ...")
+            await asyncio.sleep(interval)
+
+    try:
+        asyncio.run(_run_forever() if loop else _run_once())
+    except KeyboardInterrupt:
+        print("\nWeather strategy stopped.")
+
+
+def cmd_backtest_weather(args) -> None:
+    """Run weather backtest against historical NOAA + GHCN data."""
+    from datetime import date
+    years_back = getattr(args, "years", 3)
+    end = date.today()
+    start = date(end.year - years_back, end.month, end.day)
+    db_path = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
+
+    async def _run():
+        client, strategy = _make_weather_strategy(db_path, paper_mode=True)
+        try:
+            return await strategy.run_backtest(start, end)
+        finally:
+            await client.close()
+
+    report = asyncio.run(_run())
+    print("=" * 60)
+    print("  WEATHER BACKTEST RESULTS")
+    print("=" * 60)
+    print(f"  Total PnL:    ${report['total_pnl']:.2f}")
+    print(f"  Total Trades: {report['total_trades']}")
+    print(f"  Win Rate:     {report['win_rate']*100:.1f}%")
+    print()
+    print(f"  {'City':<22} {'Trades':>7} {'WR':>6} {'PnL':>10}")
+    print(f"  {'-'*22} {'-'*7} {'-'*6} {'-'*10}")
+    for city, stats in sorted(report["city_breakdown"].items()):
+        wr = f"{stats['wins']/stats['trades']*100:.0f}%" if stats["trades"] else "n/a"
+        print(f"  {city:<22} {stats['trades']:>7} {wr:>6} ${stats['pnl']:>8.2f}")
+    print("=" * 60)
+
+
+def cmd_train_weather_model(args) -> None:
+    """Train the NWS bias correction model on NCEI + IEM data."""
+    from datetime import date
+    from src.weather.bias_model import BiasModel
+    from src.weather.ncei_loader import NCEILoader
+    from src.weather.city_registry import CITIES
+    years_back = getattr(args, "years", 3)
+    end = date.today()
+    start = date(end.year - years_back, end.month, end.day)
+    ncei_key = os.getenv("WEATHER_NCEI_API_KEY", "")
+    if not ncei_key:
+        print("Error: WEATHER_NCEI_API_KEY not set in .env")
+        return
+
+    async def _train():
+        loader = NCEILoader(ncei_api_key=ncei_key)
+        print(f"Fetching training data {start} → {end} for {len(CITIES)} cities ...")
+        df = await loader.build_training_table(CITIES, start, end)
+        print(f"Training on {len(df)} rows ...")
+        model = BiasModel()
+        metrics = model.train(df)
+        model.save()
+        print(f"Model saved. High RMSE: {metrics['high_rmse']:.2f}°F  Low RMSE: {metrics['low_rmse']:.2f}°F")
+
+    asyncio.run(_train())
+
+
+def cmd_score_positions(args) -> None:
+    """Score closed weather positions and update calibration stats."""
+    from datetime import date
+    from src.clients.kalshi_client import KalshiClient
+    from src.weather.position_scorer import PositionScorer
+    target_str = getattr(args, "date", None) or date.today().isoformat()
+    target_date = date.fromisoformat(target_str)
+    db_path = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
+
+    async def _run():
+        client = KalshiClient()
+        try:
+            scorer = PositionScorer(db_path=db_path, kalshi_client=client)
+            results = await scorer.score_closed_positions(target_date)
+            print(f"Scored {len(results)} positions for {target_date}.")
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
+
+
+def cmd_calibration_report(args) -> None:
+    """Print per-city rolling Brier scores and active edge thresholds."""
+    from src.weather.position_scorer import PositionScorer
+    db_path = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
+
+    async def _run():
+        scorer = PositionScorer(db_path=db_path, kalshi_client=None)
+        return await scorer.get_calibration_report()
+
+    rows = asyncio.run(_run())
+    print("=" * 80)
+    print("  WEATHER MODEL CALIBRATION REPORT")
+    print("=" * 80)
+    print(f"  {'City':<22} {'Brier':>7} {'Edge Real':>10} {'Trades':>7} {'Min Edge':>9} {'Override Since'}")
+    print(f"  {'-'*22} {'-'*7} {'-'*10} {'-'*7} {'-'*9} {'-'*14}")
+    for row in rows:
+        raised = row.get("threshold_raised_at", "")[:10] if row.get("threshold_raised_at") else "-"
+        print(
+            f"  {row['city']:<22} {row['rolling_brier_score']:>7.3f} "
+            f"{row['edge_realization_rate']:>9.1%} {row['trade_count']:>7} "
+            f"{row['active_min_edge']:>9.3f} {raised}"
+        )
+    print("=" * 80)
+
+
+def cmd_weather_dashboard(args) -> None:
+    """Launch the Streamlit weather KPI dashboard."""
+    import subprocess
+    subprocess.run([
+        sys.executable, "-m", "streamlit", "run",
+        str(Path(__file__).parent / "src" / "weather" / "dashboard.py"),
+        "--server.headless", "true",
+    ], check=False)
+
+
 def cmd_health(args: argparse.Namespace) -> None:
     """Run health checks on configuration, API, and database."""
 
@@ -702,6 +872,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Set logging verbosity (default: INFO)",
     )
+    p_run.add_argument(
+        "--weather",
+        action="store_true",
+        help="Run weather temperature strategy",
+    )
     p_run.set_defaults(func=cmd_run)
 
     # --- scores ---
@@ -779,6 +954,64 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the interactive 'CLOSE ALL' confirmation (dangerous)",
     )
     p_close.set_defaults(func=cmd_close_all)
+
+    # --- backtest-weather ---
+    p_bw = subparsers.add_parser(
+        "backtest-weather",
+        help="Run weather strategy backtest",
+        description="Run weather temperature strategy backtest against historical NOAA + GHCN data.",
+    )
+    p_bw.add_argument(
+        "--years",
+        type=int,
+        default=3,
+        help="Years of history to use (default: 3)",
+    )
+    p_bw.set_defaults(func=cmd_backtest_weather)
+
+    # --- train-weather-model ---
+    p_tw = subparsers.add_parser(
+        "train-weather-model",
+        help="Train NWS bias correction model",
+        description="Train the NWS bias correction model on NCEI + IEM data for improved forecast accuracy.",
+    )
+    p_tw.add_argument(
+        "--years",
+        type=int,
+        default=3,
+        help="Years of history to train on (default: 3)",
+    )
+    p_tw.set_defaults(func=cmd_train_weather_model)
+
+    # --- score-positions ---
+    p_sp = subparsers.add_parser(
+        "score-positions",
+        help="Score closed weather positions",
+        description="Score closed weather positions and update per-city calibration stats.",
+    )
+    p_sp.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target date YYYY-MM-DD (default: today)",
+    )
+    p_sp.set_defaults(func=cmd_score_positions)
+
+    # --- calibration-report ---
+    p_cr = subparsers.add_parser(
+        "calibration-report",
+        help="Print per-city calibration stats",
+        description="Display per-city rolling Brier scores and active edge thresholds.",
+    )
+    p_cr.set_defaults(func=cmd_calibration_report)
+
+    # --- weather-dashboard ---
+    p_wd = subparsers.add_parser(
+        "weather-dashboard",
+        help="Launch Streamlit weather KPI dashboard",
+        description="Launch the Streamlit weather KPI dashboard for monitoring and analysis.",
+    )
+    p_wd.set_defaults(func=cmd_weather_dashboard)
 
     return parser
 
