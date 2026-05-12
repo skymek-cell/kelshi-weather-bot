@@ -1,8 +1,8 @@
 import asyncio
-import json
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import aiohttp
 import aiosqlite
@@ -36,7 +36,11 @@ class NOAAClient:
         overnight = [p for p in periods if not p["isDaytime"] and p["startTime"][:10] == date_str]
 
         high = float(daytime[0]["temperature"]) if daytime else float("nan")
+        if math.isnan(high):
+            print(f"[NOAAClient] No daytime period found for {city_name} on {target_date}")
         low = float(overnight[0]["temperature"]) if overnight else float("nan")
+        if math.isnan(low):
+            print(f"[NOAAClient] No overnight period found for {city_name} on {target_date}")
         spread = high - low if (high == high and low == low) else 0.0
         return Forecast(city=city_name, target_date=target_date, forecast_high=high, forecast_low=low, nbm_spread=spread)
 
@@ -57,7 +61,6 @@ class NOAAClient:
                     raise
                 await asyncio.sleep(delay)
                 delay *= 2
-        raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts")
 
     async def get_forecast(self, city: City, target_date: date, horizon_hours: int = 24) -> Forecast:
         """Fetch NWS point forecast, using SQLite cache if fresh."""
@@ -110,6 +113,6 @@ class NOAAClient:
             await db.commit()
             await db.execute(
                 "INSERT OR REPLACE INTO pipeline_metadata VALUES ('last_nws_fetch', ?, ?)",
-                (datetime.now(timezone.utc).isoformat(), now)
+                (now, now)
             )
             await db.commit()
