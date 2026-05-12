@@ -38,7 +38,7 @@ CITIES: List[City] = [
     City("Nashville",      "BNA",  "OHX", 67,  78,  36.1627, -86.7816, "USW00013897", "KBNA"),
     City("Oklahoma City",  "OKC",  "OUN", 116, 85,  35.4676, -97.5164, "USW00013967", "KOKC"),
     City("El Paso",        "ELP",  "EPZ", 91,  82,  31.7619, -106.4850,"USW00023044", "KELP"),
-    City("Las Vegas",      "LAS",  "VEF", 40,  31,  36.1699, -115.1398,"USW00023169", "KLAS"),
+    City("Las Vegas",      "LAS",  "VEF", 123, 98,  36.1699, -115.1398,"USW00023169", "KLAS"),
     City("Louisville",     "SDF",  "LMK", 70,  68,  38.2527, -85.7585, "USW00093821", "KSDF"),
     City("Memphis",        "MEM",  "MEG", 83,  95,  35.1495, -90.0490, "USW00013893", "KMEM"),
 ]

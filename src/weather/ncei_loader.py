@@ -62,30 +62,48 @@ class NCEILoader:
         return df
 
     async def fetch_actuals(self, city_name: str, ghcn_station_id: str, start: date, end: date) -> pd.DataFrame:
-        """Fetch GHCN-Daily max/min temps from NCEI CDO API with pagination."""
-        base_url = (
-            f"{NCEI_BASE}/data"
-            f"?datasetid=GHCND"
-            f"&stationid=GHCND:{ghcn_station_id}"
-            f"&datatypeid=TMAX,TMIN"
-            f"&startdate={start.isoformat()}"
-            f"&enddate={end.isoformat()}"
-            f"&units=standard"
-            f"&limit=1000"
-        )
+        """Fetch GHCN-Daily max/min temps from NCEI CDO API.
+
+        NCEI limits requests to 1 year per call, so we chunk by year and concatenate.
+        """
+        from datetime import timedelta
+
         all_results = []
-        offset = 1
+        # Split into yearly chunks — NCEI rejects ranges > 365 days
+        chunk_start = start
         async with aiohttp.ClientSession(headers={"token": self._ncei_key}) as session:
-            while True:
-                url = f"{base_url}&offset={offset}"
-                async with session.get(url) as resp:
-                    resp.raise_for_status()
-                    raw = await resp.json()
-                results = raw.get("results", [])
-                all_results.extend(results)
-                if len(results) < 1000:
-                    break
-                offset += 1000
+            while chunk_start <= end:
+                chunk_end = min(
+                    date(chunk_start.year, 12, 31),
+                    end,
+                )
+                base_url = (
+                    f"{NCEI_BASE}/data"
+                    f"?datasetid=GHCND"
+                    f"&stationid=GHCND:{ghcn_station_id}"
+                    f"&datatypeid=TMAX,TMIN"
+                    f"&startdate={chunk_start.isoformat()}"
+                    f"&enddate={chunk_end.isoformat()}"
+                    f"&units=standard"
+                    f"&limit=1000"
+                )
+                offset = 1
+                while True:
+                    url = f"{base_url}&offset={offset}"
+                    try:
+                        async with session.get(url) as resp:
+                            resp.raise_for_status()
+                            raw = await resp.json()
+                    except Exception as exc:
+                        print(f"[NCEILoader] GHCN fetch failed for {city_name} {chunk_start}–{chunk_end}: {exc}")
+                        break
+                    results = raw.get("results", [])
+                    all_results.extend(results)
+                    if len(results) < 1000:
+                        break
+                    offset += 1000
+                # Advance to next year
+                chunk_start = date(chunk_start.year + 1, 1, 1)
         return self._parse_ghcn({"results": all_results})
 
     async def fetch_iem_mos_forecasts(self, iem_station_id: str, start: date, end: date) -> pd.DataFrame:
