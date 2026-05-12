@@ -176,14 +176,20 @@ class XAIClient(TradingLoggerMixin):
     # ------------------------------------------------------------------
 
     def _get_openrouter_client(self):
-        """Lazy-init OpenRouter client."""
+        """Lazy-init the underlying LLM client (OpenRouter or DeepSeek direct)."""
         if self._openrouter_client is None:
+            provider = settings.api.llm_provider.lower()
             try:
-                from src.clients.openrouter_client import OpenRouterClient
-                self._openrouter_client = OpenRouterClient(db_manager=self.db_manager)
-                self.logger.info("OpenRouter client initialised (via XAIClient shim)")
+                if provider == "deepseek":
+                    from src.clients.deepseek_client import DeepSeekClient
+                    self._openrouter_client = DeepSeekClient(db_manager=self.db_manager)
+                    self.logger.info("DeepSeek client initialised (via XAIClient shim)")
+                else:
+                    from src.clients.openrouter_client import OpenRouterClient
+                    self._openrouter_client = OpenRouterClient(db_manager=self.db_manager)
+                    self.logger.info("OpenRouter client initialised (via XAIClient shim)")
             except Exception as e:
-                self.logger.error(f"Failed to init OpenRouter client: {e}")
+                self.logger.error(f"Failed to init LLM client (provider={provider}): {e}")
         return self._openrouter_client
 
     async def get_completion(
