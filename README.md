@@ -24,6 +24,13 @@ Signed Kalshi API client, market-data ingestion, position tracking, SQLite telem
 
 ## Quick Start
 
+### System Dependencies
+
+macOS only:
+```bash
+brew install libomp  # required by lightgbm (weather strategy)
+```
+
 ```bash
 # 1. Clone and set up
 git clone https://github.com/ryanfrigo/kalshi-ai-trading-bot.git

@@ -67,5 +67,5 @@ json-repair
 
 # Weather strategy
 lightgbm>=4.3.0
-streamlit>=1.35.0
+streamlit>=1.35.0,<2.0
 plotly>=5.22.0
