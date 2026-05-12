@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import uuid
@@ -98,11 +99,10 @@ class WeatherStrategy:
 
                 city_min_edge = thresholds.get(city.name, self._min_edge)
 
-                for direction, corrected, rmse in [
-                    ("high_yes", c_high, rmse_high), ("high_no", c_high, rmse_high),
-                    ("low_yes", c_low, rmse_low), ("low_no", c_low, rmse_low),
-                ]:
-                    ticker = await self._resolve_kalshi_ticker(city, target_date, direction)
+                for dim, corrected, rmse in [("HIGH", c_high, rmse_high), ("LOW", c_low, rmse_low)]:
+                    if math.isnan(corrected):
+                        continue
+                    ticker = await self._resolve_kalshi_ticker(city, target_date, dim)
                     if not ticker:
                         continue
                     market_data = await self._get_market_data(ticker)
@@ -111,36 +111,37 @@ class WeatherStrategy:
                     market_prob = market_data.get("yes_price", 50) / 100.0
                     threshold = market_data.get("threshold_temp", corrected)
 
-                    side = direction.split("_")[1].upper()
-                    model_prob = compute_model_prob(corrected, rmse, threshold, side)
-                    signal = TradeSignal.evaluate(
-                        model_prob=model_prob, market_prob=market_prob,
-                        min_edge=city_min_edge,
-                        open_interest_usd=market_data.get("volume", 0) / 100.0,
-                        market_closes_within_hours=market_data.get("hours_to_close", 99),
-                    )
+                    for side in ("YES", "NO"):
+                        direction = f"{dim.lower()}_{side.lower()}"
+                        model_prob = compute_model_prob(corrected, rmse, threshold, side)
+                        signal = TradeSignal.evaluate(
+                            model_prob=model_prob, market_prob=market_prob,
+                            min_edge=city_min_edge,
+                            open_interest_usd=market_data.get("volume", 0) / 100.0,
+                            market_closes_within_hours=market_data.get("hours_to_close", 99),
+                        )
 
-                    if not signal.should_trade:
-                        continue
+                        if not signal.should_trade:
+                            continue
 
-                    size = kelly_size(
-                        edge=abs(signal.edge), payout=1.0, bankroll=bankroll,
-                        kelly_fraction=self._kelly_fraction,
-                        max_market_pct=self._max_market_pct,
-                        min_order_usd=self._min_order_usd,
-                    )
-                    if size == 0.0:
-                        continue
+                        size = kelly_size(
+                            edge=abs(signal.edge), payout=1.0, bankroll=bankroll,
+                            kelly_fraction=self._kelly_fraction,
+                            max_market_pct=self._max_market_pct,
+                            min_order_usd=self._min_order_usd,
+                        )
+                        if size == 0.0:
+                            continue
 
-                    candidate = WeatherTradeCandidate(
-                        city=city, target_date=target_date, direction=direction,
-                        market_ticker=ticker, signal=signal,
-                        position_size_usd=size, model_prob=model_prob,
-                        market_prob=market_prob, corrected_forecast=corrected,
-                        threshold=threshold,
-                    )
-                    candidates.append(candidate)
-                    await self._place_order(candidate, bankroll)
+                        candidate = WeatherTradeCandidate(
+                            city=city, target_date=target_date, direction=direction,
+                            market_ticker=ticker, signal=signal,
+                            position_size_usd=size, model_prob=model_prob,
+                            market_prob=market_prob, corrected_forecast=corrected,
+                            threshold=threshold,
+                        )
+                        candidates.append(candidate)
+                        await self._place_order(candidate, bankroll)
 
         return candidates
 

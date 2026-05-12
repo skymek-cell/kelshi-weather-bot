@@ -93,10 +93,14 @@ class NOAAClient:
             fetched_ts = datetime.fromisoformat(row["fetched_at"]).timestamp()
             if now_ts - fetched_ts > CACHE_TTL_SECONDS:
                 return None
+            def _to_float(v):
+                return float(v) if v is not None else float("nan")
             return Forecast(
                 city=row["city"], target_date=date.fromisoformat(row["target_date"]),
-                forecast_high=row["forecast_high"], forecast_low=row["forecast_low"],
-                nbm_spread=row["nbm_spread"], horizon_hours=row["horizon_hours"]
+                forecast_high=_to_float(row["forecast_high"]),
+                forecast_low=_to_float(row["forecast_low"]),
+                nbm_spread=_to_float(row["nbm_spread"]),
+                horizon_hours=row["horizon_hours"]
             )
 
     async def _cache(self, forecast: Forecast, horizon_hours: int) -> None:

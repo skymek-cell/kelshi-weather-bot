@@ -79,14 +79,26 @@ class BiasModel:
         """Returns (corrected_high, corrected_low, high_rmse, low_rmse)."""
         if self._high_model is None:
             raise RuntimeError("Model not trained. Call train() or load() first.")
-        city_enc = self._city_encoder.transform([city])[0]
-        row_high = [[city_enc, month, day_of_week, horizon_hours, nws_high, nbm_spread]]
-        row_low = [[city_enc, month, day_of_week, horizon_hours, nws_low, nbm_spread]]
-        df_high = pd.DataFrame(row_high, columns=FEATURE_COLS)
-        df_low = pd.DataFrame(row_low, columns=FEATURE_COLS)
-        corrected_high = nws_high + float(self._high_model.predict(df_high)[0])
-        corrected_low = nws_low + float(self._low_model.predict(df_low)[0])
-        return corrected_high, corrected_low, self._rmse.get("high", DEFAULT_HIGH_RMSE), self._rmse.get("low", DEFAULT_LOW_RMSE)
+        city_enc = float(self._city_encoder.transform([city])[0])
+        nbm = float(nbm_spread) if nbm_spread is not None else 0.0
+        rmse_high = self._rmse.get("high", DEFAULT_HIGH_RMSE)
+        rmse_low = self._rmse.get("low", DEFAULT_LOW_RMSE)
+
+        if nws_high is not None and not np.isnan(float(nws_high)):
+            row = [[city_enc, float(month), float(day_of_week), float(horizon_hours), float(nws_high), nbm]]
+            df = pd.DataFrame(row, columns=FEATURE_COLS, dtype=float)
+            corrected_high = float(nws_high) + float(self._high_model.predict(df)[0])
+        else:
+            corrected_high = float("nan")
+
+        if nws_low is not None and not np.isnan(float(nws_low)):
+            row = [[city_enc, float(month), float(day_of_week), float(horizon_hours), float(nws_low), nbm]]
+            df = pd.DataFrame(row, columns=FEATURE_COLS, dtype=float)
+            corrected_low = float(nws_low) + float(self._low_model.predict(df)[0])
+        else:
+            corrected_low = float("nan")
+
+        return corrected_high, corrected_low, rmse_high, rmse_low
 
     def save(self) -> None:
         if self._high_model is None:
