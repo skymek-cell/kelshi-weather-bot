@@ -209,3 +209,6 @@ secrets.yaml
 *.pem
 *.key
 .env*
+
+# Trained ML model artifacts
+models/
