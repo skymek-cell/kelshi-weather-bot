@@ -146,19 +146,26 @@ class WeatherStrategy:
 
     async def _resolve_kalshi_ticker(self, city: City, target_date: date, direction: str) -> Optional[str]:
         """
-        Look up the Kalshi market ticker for this city/date/direction.
-        The exact ticker format must be confirmed against the live Kalshi API.
-        This implementation searches markets by event_ticker prefix.
+        Look up the Kalshi market ticker for this city/date/direction using the
+        real series tickers (e.g. KXHIGHTHOU / KXLOWTHOU). Returns the first
+        "above-threshold" market (suffix T{N}, not B range) for the target date.
         """
+        series = city.kalshi_high_series if direction == "HIGH" else city.kalshi_low_series
+        if not series:
+            return None
+        date_str = target_date.strftime("%y%b%d").upper()  # e.g. "26MAY13"
         try:
-            markets = await self._kalshi.get_markets(event_ticker=f"WEATHER-{city.kalshi_prefix}")
-            date_str = target_date.strftime("%y%b%d").upper()
-            target = "H" if "high" in direction else "L"
-            for m in markets.get("markets", []):
+            resp = await self._kalshi.get_markets(series_ticker=series, limit=20, status="open")
+            for m in resp.get("markets", []):
                 ticker = m.get("ticker", "")
                 parts = ticker.split("-")
-                if date_str in ticker and parts and parts[-1].startswith(target):
-                    return ticker
+                if len(parts) >= 3 and parts[1] == date_str:
+                    suffix = parts[-1]
+                    # "T{N}" markets are directional (above or below); skip "B{N}" range markets
+                    if suffix.startswith("T") and "." not in suffix:
+                        title = m.get("title", "")
+                        if ">" in title:
+                            return ticker
         except Exception as e:
             logger.debug("_resolve_kalshi_ticker failed for %s/%s: %s", city.name, direction, e)
         return None
@@ -180,8 +187,9 @@ class WeatherStrategy:
             threshold_temp = self._extract_threshold(market.get("title", ""))
             if threshold_temp is None:
                 return None
+            yes_bid = market.get("yes_bid") or market.get("yes_ask") or 50
             return {
-                "yes_price": market.get("yes_bid", 50),
+                "yes_price": yes_bid,
                 "volume": market.get("volume", 0),
                 "hours_to_close": hours_to_close,
                 "threshold_temp": threshold_temp,
@@ -191,7 +199,15 @@ class WeatherStrategy:
             return None
 
     def _extract_threshold(self, title: str) -> Optional[float]:
-        """Extract temperature threshold from market title, e.g. 'Will NYC high exceed 85°F?' → 85.0"""
+        """Extract temperature threshold from market title.
+
+        Handles Kalshi formats like:
+          "Will the high temperature be  >94° on May 13, 2026?"
+          "Will NYC high exceed 85°F?"
+        """
+        match = re.search(r"[>]\s*(\d+(?:\.\d+)?)\s*°", title)
+        if match:
+            return float(match.group(1))
         match = re.search(r"(\d+(?:\.\d+)?)\s*°?\s*F", title)
         return float(match.group(1)) if match else None
 
