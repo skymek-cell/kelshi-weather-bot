@@ -82,7 +82,8 @@ class NCEILoader:
         all_results = []
         # Split into yearly chunks — NCEI rejects ranges > 365 days
         chunk_start = start
-        async with aiohttp.ClientSession(headers={"token": self._ncei_key}) as session:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(headers={"token": self._ncei_key}, timeout=timeout) as session:
             while chunk_start <= end:
                 chunk_end = min(
                     date(chunk_start.year, 12, 31),
@@ -125,7 +126,8 @@ class NCEILoader:
         """
         frames = []
         current = start.replace(day=1)
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             while current <= end:
                 url = (
                     f"{IEM_MOS_BASE}"
