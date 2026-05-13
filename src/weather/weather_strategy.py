@@ -192,9 +192,21 @@ class WeatherStrategy:
             threshold_temp = self._extract_threshold(market.get("title", ""))
             if threshold_temp is None:
                 return None
-            yes_bid = market.get("yes_bid") or market.get("yes_ask") or 50
+            yes_bid = market.get("yes_bid") or 0
+            yes_ask = market.get("yes_ask") or 0
+            # Use mid-price when both sides present, otherwise whichever is available
+            if yes_bid > 0 and yes_ask > 0:
+                yes_price = (yes_bid + yes_ask) / 2
+            elif yes_ask > 0:
+                yes_price = yes_ask
+            elif yes_bid > 0:
+                yes_price = yes_bid
+            else:
+                if not self._paper_mode:
+                    return None  # no real price in live mode — skip
+                yes_price = 50  # paper mode fallback
             return {
-                "yes_price": yes_bid,
+                "yes_price": yes_price,
                 "volume": market.get("volume") or 0,
                 "hours_to_close": hours_to_close,
                 "threshold_temp": threshold_temp,

@@ -37,6 +37,6 @@ class TradeSignal:
             return cls(False, edge, model_prob, market_prob, "insufficient_liquidity")
         if market_closes_within_hours > MAX_HOURS_TO_CLOSE:
             return cls(False, edge, model_prob, market_prob, "too_far_out")
-        if abs(edge) < min_edge:
+        if edge < min_edge:
             return cls(False, edge, model_prob, market_prob, "edge_below_threshold")
         return cls(True, edge, model_prob, market_prob, "signal_ok")
