@@ -106,7 +106,7 @@ class WeatherStrategy:
                 for dim, corrected, rmse in [("HIGH", c_high, rmse_high), ("LOW", c_low, rmse_low)]:
                     if math.isnan(corrected):
                         continue
-                    ticker = await self._resolve_kalshi_ticker(city, target_date, dim)
+                    ticker = await self._resolve_kalshi_ticker(city, target_date, dim, corrected)
                     if not ticker:
                         continue
                     market_data = await self._get_market_data(ticker)
@@ -153,28 +153,34 @@ class WeatherStrategy:
 
         return candidates
 
-    async def _resolve_kalshi_ticker(self, city: City, target_date: date, direction: str) -> Optional[str]:
+    async def _resolve_kalshi_ticker(self, city: City, target_date: date, direction: str, corrected_forecast: float) -> Optional[str]:
         """
-        Look up the Kalshi market ticker for this city/date/direction using the
-        real series tickers (e.g. KXHIGHTHOU / KXLOWTHOU). Returns the first
-        "above-threshold" market (suffix T{N}, not B range) for the target date.
+        Find the "above threshold" market whose threshold is closest to the
+        model's corrected forecast. This targets a near-50/50 market with real
+        price discovery rather than an extreme threshold everyone agrees on.
         """
         series = city.kalshi_high_series if direction == "HIGH" else city.kalshi_low_series
         if not series:
             return None
         date_str = target_date.strftime("%y%b%d").upper()  # e.g. "26MAY13"
         try:
-            resp = await self._kalshi.get_markets(series_ticker=series, limit=20, status="open")
+            resp = await self._kalshi.get_markets(series_ticker=series, limit=50, status="open")
+            candidates = []
             for m in resp.get("markets", []):
                 ticker = m.get("ticker", "")
                 parts = ticker.split("-")
                 if len(parts) >= 3 and parts[1] == date_str:
                     suffix = parts[-1]
-                    # "T{N}" markets are directional (above or below); skip "B{N}" range markets
                     if suffix.startswith("T") and "." not in suffix:
                         title = m.get("title", "")
                         if ">" in title:
-                            return ticker
+                            threshold = self._extract_threshold(title)
+                            if threshold is not None:
+                                candidates.append((ticker, threshold))
+            if not candidates:
+                return None
+            # Pick the market whose threshold is closest to our corrected forecast
+            return min(candidates, key=lambda t: abs(t[1] - corrected_forecast))[0]
         except Exception as e:
             logger.debug("_resolve_kalshi_ticker failed for %s/%s: %s", city.name, direction, e)
         return None
