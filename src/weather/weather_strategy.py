@@ -192,9 +192,16 @@ class WeatherStrategy:
             threshold_temp = self._extract_threshold(market.get("title", ""))
             if threshold_temp is None:
                 return None
-            yes_bid = market.get("yes_bid") or 0
-            yes_ask = market.get("yes_ask") or 0
-            # Use mid-price when both sides present, otherwise whichever is available
+            # Individual market endpoint returns prices as dollar strings (e.g. "0.0100")
+            # Convert to integer cents for consistency with the rest of the system
+            def _dollars_to_cents(val) -> int:
+                try:
+                    return round(float(val) * 100)
+                except (TypeError, ValueError):
+                    return 0
+
+            yes_bid = _dollars_to_cents(market.get("yes_bid_dollars"))
+            yes_ask = _dollars_to_cents(market.get("yes_ask_dollars"))
             if yes_bid > 0 and yes_ask > 0:
                 yes_price = (yes_bid + yes_ask) / 2
             elif yes_ask > 0:
@@ -205,9 +212,15 @@ class WeatherStrategy:
                 if not self._paper_mode:
                     return None  # no real price in live mode — skip
                 yes_price = 50  # paper mode fallback
+
+            volume_fp = market.get("volume_fp") or market.get("volume") or 0
+            try:
+                volume = float(volume_fp)
+            except (TypeError, ValueError):
+                volume = 0
             return {
                 "yes_price": yes_price,
-                "volume": market.get("volume") or 0,
+                "volume": volume,
                 "hours_to_close": hours_to_close,
                 "threshold_temp": threshold_temp,
             }
