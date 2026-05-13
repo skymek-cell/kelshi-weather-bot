@@ -607,13 +607,8 @@ def cmd_train_weather_model(args) -> None:
     years_back = getattr(args, "years", 3)
     end = date.today()
     start = date(end.year - years_back, end.month, end.day)
-    ncei_key = os.getenv("WEATHER_NCEI_API_KEY", "")
-    if not ncei_key:
-        print("Error: WEATHER_NCEI_API_KEY not set in .env")
-        return
-
     async def _train():
-        loader = NCEILoader(ncei_api_key=ncei_key)
+        loader = NCEILoader()
         print(f"Fetching training data {start} → {end} for {len(CITIES)} cities ...")
         df = await loader.build_training_table(CITIES, start, end)
         print(f"Training on {len(df)} rows ...")
