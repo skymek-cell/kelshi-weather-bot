@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS weather_forecasts (
     forecast_low REAL,
     nbm_spread REAL,
     horizon_hours INTEGER NOT NULL DEFAULT 24,
+    precip_probability REAL DEFAULT 0,
+    windspeed_max REAL DEFAULT 0,
     fetched_at TEXT NOT NULL,
     UNIQUE(city, target_date, horizon_hours)
 );
@@ -80,4 +82,10 @@ async def initialize_weather_schema(db_path: str) -> None:
     import aiosqlite
     async with aiosqlite.connect(db_path) as db:
         await db.executescript(WEATHER_SCHEMA_SQL)
+        # Migrate existing tables that predate new columns
+        for col, default in [("precip_probability", "0"), ("windspeed_max", "0")]:
+            try:
+                await db.execute(f"ALTER TABLE weather_forecasts ADD COLUMN {col} REAL DEFAULT {default}")
+            except Exception:
+                pass  # column already exists
         await db.commit()

@@ -95,7 +95,10 @@ class WeatherStrategy:
                     c_high, c_low, rmse_high, rmse_low = self._bias_model.predict(
                         city=city.name, month=target_date.month, day_of_week=target_date.weekday(),
                         horizon_hours=24, nws_high=forecast.forecast_high,
-                        nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread
+                        nws_low=forecast.forecast_low, nbm_spread=forecast.nbm_spread,
+                        day_of_year=target_date.timetuple().tm_yday,
+                        precip_probability=forecast.precip_probability,
+                        windspeed_max=forecast.windspeed_max,
                     )
                 except Exception as exc:
                     logger.warning(f"[WeatherStrategy] Bias model failed for {city.name}: {exc}")
@@ -112,14 +115,15 @@ class WeatherStrategy:
                     market_data = await self._get_market_data(ticker)
                     if not market_data:
                         continue
-                    market_prob = market_data.get("yes_price", 50) / 100.0
+                    # Use actual ask prices for edge — this is the real cost to enter
+                    yes_ask = market_data.get("yes_ask", 50) / 100.0
+                    no_ask = market_data.get("no_ask", 50) / 100.0
                     threshold = market_data.get("threshold_temp", corrected)
 
                     for side in ("YES", "NO"):
                         direction = f"{dim.lower()}_{side.lower()}"
                         model_prob = compute_model_prob(corrected, rmse, threshold, side)
-                        # YES buyers pay yes_price; NO buyers pay (1 - yes_price)
-                        market_side_prob = market_prob if side == "YES" else (1.0 - market_prob)
+                        market_side_prob = yes_ask if side == "YES" else no_ask
                         volume_usd = market_data.get("volume", 0) / 100.0
                         signal = TradeSignal.evaluate(
                             model_prob=model_prob, market_prob=market_side_prob,
@@ -212,16 +216,18 @@ class WeatherStrategy:
 
             yes_bid = _dollars_to_cents(market.get("yes_bid_dollars"))
             yes_ask = _dollars_to_cents(market.get("yes_ask_dollars"))
-            if yes_bid > 0 and yes_ask > 0:
-                yes_price = (yes_bid + yes_ask) / 2
-            elif yes_ask > 0:
-                yes_price = yes_ask
-            elif yes_bid > 0:
-                yes_price = yes_bid
-            else:
+            no_bid = _dollars_to_cents(market.get("no_bid_dollars"))
+            no_ask = _dollars_to_cents(market.get("no_ask_dollars"))
+
+            # Fall back gracefully when one side is missing
+            if yes_ask == 0 and no_bid > 0:
+                yes_ask = 100 - no_bid
+            if no_ask == 0 and yes_bid > 0:
+                no_ask = 100 - yes_bid
+            if yes_ask == 0 and no_ask == 0:
                 if not self._paper_mode:
-                    return None  # no real price in live mode — skip
-                yes_price = 50  # paper mode fallback
+                    return None
+                yes_ask, no_ask = 50, 50
 
             volume_fp = market.get("volume_fp") or market.get("volume") or 0
             try:
@@ -229,7 +235,8 @@ class WeatherStrategy:
             except (TypeError, ValueError):
                 volume = 0
             return {
-                "yes_price": yes_price,
+                "yes_ask": yes_ask,
+                "no_ask": no_ask,
                 "volume": volume,
                 "hours_to_close": hours_to_close,
                 "threshold_temp": threshold_temp,

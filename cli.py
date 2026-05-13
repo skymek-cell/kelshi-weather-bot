@@ -615,7 +615,14 @@ def cmd_train_weather_model(args) -> None:
         model = BiasModel()
         metrics = model.train(df)
         model.save()
-        print(f"Model saved. High RMSE: {metrics['high_rmse']:.2f}°F  Low RMSE: {metrics['low_rmse']:.2f}°F")
+        high_rmses = [v for k, v in metrics.items() if k.endswith("_high_rmse")]
+        low_rmses = [v for k, v in metrics.items() if k.endswith("_low_rmse")]
+        avg_high = sum(high_rmses) / len(high_rmses) if high_rmses else 0
+        avg_low = sum(low_rmses) / len(low_rmses) if low_rmses else 0
+        best_high = min(high_rmses) if high_rmses else 0
+        best_low = min(low_rmses) if low_rmses else 0
+        print(f"Model saved. Avg High RMSE: {avg_high:.2f}°F  Avg Low RMSE: {avg_low:.2f}°F")
+        print(f"             Best High RMSE: {best_high:.2f}°F  Best Low RMSE: {best_low:.2f}°F")
 
     asyncio.run(_train())
 

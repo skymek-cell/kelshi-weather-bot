@@ -48,18 +48,15 @@ class NCEILoader:
         return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
     def _fetch_open_meteo_forecasts(self, lat: float, lon: float, start: date, end: date) -> pd.DataFrame:
-        """Fetch daily forecast high/low from Open-Meteo historical forecast API.
-
-        Uses archived model runs (GFS/IFS) to get what the model predicted for each day.
-        Coverage: 2022-present. Returns daily max/min as forecast_high/forecast_low.
-        """
+        """Fetch daily forecast high/low + precip/wind from Open-Meteo historical forecast API."""
         params = {
             "latitude": lat,
             "longitude": lon,
             "start_date": start.isoformat(),
             "end_date": end.isoformat(),
-            "daily": "temperature_2m_max,temperature_2m_min",
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,windspeed_10m_max",
             "temperature_unit": "fahrenheit",
+            "windspeed_unit": "mph",
             "timezone": "auto",
         }
         resp = requests.get(OPEN_METEO_FORECAST_BASE, params=params, timeout=30)
@@ -69,17 +66,23 @@ class NCEILoader:
         times = daily.get("time", [])
         highs = daily.get("temperature_2m_max", [])
         lows = daily.get("temperature_2m_min", [])
+        precips = daily.get("precipitation_probability_max", [])
+        winds = daily.get("windspeed_10m_max", [])
         rows = []
-        for t, h, l in zip(times, highs, lows):
+        for i, t in enumerate(times):
+            h = highs[i] if i < len(highs) else None
+            l = lows[i] if i < len(lows) else None
             if h is None or l is None:
                 continue
             rows.append({
                 "date": date.fromisoformat(t),
                 "forecast_high": float(h),
                 "forecast_low": float(l),
+                "precip_probability": float(precips[i]) if i < len(precips) and precips[i] is not None else 0.0,
+                "windspeed_max": float(winds[i]) if i < len(winds) and winds[i] is not None else 0.0,
             })
         if not rows:
-            return pd.DataFrame(columns=["date", "forecast_high", "forecast_low", "nbm_spread"])
+            return pd.DataFrame(columns=["date", "forecast_high", "forecast_low", "nbm_spread", "precip_probability", "windspeed_max"])
         df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
         df["nbm_spread"] = df["forecast_high"] - df["forecast_low"]
         return df
@@ -90,9 +93,14 @@ class NCEILoader:
         df["city"] = city
         df["error_high"] = df["actual_high"] - df["forecast_high"]
         df["error_low"] = df["actual_low"] - df["forecast_low"]
+        df["day_of_year"] = df["date"].apply(lambda d: d.timetuple().tm_yday)
         df["month"] = df["date"].apply(lambda d: d.month)
         df["day_of_week"] = df["date"].apply(lambda d: d.weekday())
         df["horizon_hours"] = 24
+        if "precip_probability" not in df.columns:
+            df["precip_probability"] = 0.0
+        if "windspeed_max" not in df.columns:
+            df["windspeed_max"] = 0.0
         return df
 
     async def fetch_actuals(self, city_name: str, lat: float, lon: float, start: date, end: date) -> pd.DataFrame:
