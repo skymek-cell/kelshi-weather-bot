@@ -79,7 +79,9 @@ class WeatherStrategy:
         bankroll = await self._get_bankroll()
         thresholds = await self._get_active_thresholds()
         candidates = []
-        dates = [date.today(), date.today() + timedelta(days=1)]
+        # Only trade tomorrow's markets — today's temperature has already occurred
+        # by the time the bot typically runs, making today's forecasts stale.
+        dates = [date.today() + timedelta(days=1)]
 
         for target_date in dates:
             for city in CITIES:
@@ -116,9 +118,11 @@ class WeatherStrategy:
                     for side in ("YES", "NO"):
                         direction = f"{dim.lower()}_{side.lower()}"
                         model_prob = compute_model_prob(corrected, rmse, threshold, side)
+                        # YES buyers pay yes_price; NO buyers pay (1 - yes_price)
+                        market_side_prob = market_prob if side == "YES" else (1.0 - market_prob)
                         volume_usd = market_data.get("volume", 0) / 100.0
                         signal = TradeSignal.evaluate(
-                            model_prob=model_prob, market_prob=market_prob,
+                            model_prob=model_prob, market_prob=market_side_prob,
                             min_edge=city_min_edge,
                             # In paper mode bypass liquidity gate so illiquid markets still get evaluated
                             open_interest_usd=volume_usd if not self._paper_mode else 1_000.0,
@@ -141,7 +145,7 @@ class WeatherStrategy:
                             city=city, target_date=target_date, direction=direction,
                             market_ticker=ticker, signal=signal,
                             position_size_usd=size, model_prob=model_prob,
-                            market_prob=market_prob, corrected_forecast=corrected,
+                            market_prob=market_side_prob, corrected_forecast=corrected,
                             threshold=threshold,
                         )
                         candidates.append(candidate)
