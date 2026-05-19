@@ -1,15 +1,20 @@
 import os
+import re
 from datetime import date, datetime, timezone
 from typing import Optional
 
 import aiosqlite
+import requests
 
+from src.weather.city_registry import get_city
 from src.weather.db_schema import initialize_weather_schema
 
 BRIER_LOOKBACK = int(os.getenv("WEATHER_BRIER_LOOKBACK", "30"))
 BRIER_THRESHOLD = float(os.getenv("WEATHER_BRIER_THRESHOLD", "0.20"))
 GLOBAL_MIN_EDGE = float(os.getenv("WEATHER_MIN_EDGE", "0.08"))
 THRESHOLD_STEP = 0.03
+
+OPEN_METEO_ARCHIVE_BASE = "https://archive-api.open-meteo.com/v1/archive"
 
 
 def brier_score(model_prob: float, actual_outcome: int) -> float:
@@ -20,6 +25,127 @@ class PositionScorer:
     def __init__(self, db_path: str, kalshi_client):
         self._db_path = db_path
         self._kalshi = kalshi_client
+
+    def _extract_threshold(self, title: str) -> Optional[float]:
+        match = re.search(r"[>]\s*(\d+(?:\.\d+)?)\s*°", title)
+        if match:
+            return float(match.group(1))
+        match = re.search(r"(\d+(?:\.\d+)?)\s*°?\s*F", title)
+        return float(match.group(1)) if match else None
+
+    def _fetch_actual_temp(self, city_name: str, target_date: date, dimension: str) -> Optional[float]:
+        """Fetch observed high or low temperature from Open-Meteo archive."""
+        try:
+            city = get_city(city_name)
+        except KeyError:
+            print(f"[PositionScorer] Unknown city '{city_name}' — actual_temp not fetched")
+            return None
+        try:
+            date_str = target_date.isoformat()
+            resp = requests.get(
+                OPEN_METEO_ARCHIVE_BASE,
+                params={
+                    "latitude": city.lat,
+                    "longitude": city.lon,
+                    "start_date": date_str,
+                    "end_date": date_str,
+                    "daily": "temperature_2m_max,temperature_2m_min",
+                    "temperature_unit": "fahrenheit",
+                    "timezone": "auto",
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            daily = resp.json().get("daily", {})
+            if "high" in dimension.lower():
+                vals = daily.get("temperature_2m_max", [])
+            else:
+                vals = daily.get("temperature_2m_min", [])
+            return float(vals[0]) if vals and vals[0] is not None else None
+        except Exception as exc:
+            print(f"[PositionScorer] Open-Meteo fetch failed for {city_name}/{target_date}: {exc}")
+            return None
+
+    async def score_all_open_positions(self) -> list[dict]:
+        """
+        Sweep all open weather positions regardless of date.
+        Score any whose Kalshi market has resolved, fetching the actual
+        temperature from Open-Meteo archive and storing it in position_outcomes.
+        """
+        await initialize_weather_schema(self._db_path)
+        results = []
+        now = datetime.now(timezone.utc).isoformat()
+
+        async with aiosqlite.connect(self._db_path) as db:
+            db.row_factory = aiosqlite.Row
+            open_positions = await (await db.execute(
+                "SELECT * FROM weather_positions WHERE status='open'"
+            )).fetchall()
+
+        async with aiosqlite.connect(self._db_path) as db:
+            for pos in open_positions:
+                ticker = pos["market_ticker"]
+                try:
+                    market_resp = await self._kalshi.get_market(ticker)
+                    market = market_resp.get("market", {})
+                    if market.get("status") not in ("finalized", "settled"):
+                        continue
+
+                    result_val = market.get("result", "")
+                    actual_outcome = 1 if result_val == "yes" else 0
+                    model_prob = pos["model_prob"]
+                    score = brier_score(model_prob, actual_outcome)
+                    side = "yes" if "yes" in pos["direction"] else "no"
+                    entry_cents = pos["entry_price_cents"] or 0
+                    pnl = (
+                        (100 - entry_cents) / 100.0 * pos["quantity"]
+                        if actual_outcome == (1 if side == "yes" else 0)
+                        else -entry_cents / 100.0 * pos["quantity"]
+                    )
+
+                    target_date = date.fromisoformat(pos["target_date"])
+                    actual_temp = self._fetch_actual_temp(pos["city"], target_date, pos["direction"])
+                    threshold_temp = self._extract_threshold(market.get("title", ""))
+
+                    row = {
+                        "weather_position_id": pos["id"],
+                        "city": pos["city"],
+                        "date": pos["target_date"],
+                        "direction": pos["direction"],
+                        "market_ticker": ticker,
+                        "market_prob": pos["market_prob"],
+                        "model_prob": model_prob,
+                        "edge": pos["edge"],
+                        "actual_temp": actual_temp,
+                        "threshold_temp": threshold_temp,
+                        "actual_outcome": actual_outcome,
+                        "pnl": pnl,
+                        "brier_score": score,
+                        "scored_at": now,
+                    }
+                    results.append(row)
+
+                    await db.execute(
+                        """INSERT OR IGNORE INTO position_outcomes
+                           (weather_position_id, city, date, direction, market_ticker,
+                            market_prob, model_prob, edge, actual_temp, actual_outcome,
+                            pnl, brier_score, scored_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (row["weather_position_id"], row["city"], row["date"], row["direction"],
+                         row["market_ticker"], row["market_prob"], row["model_prob"], row["edge"],
+                         row["actual_temp"], row["actual_outcome"], row["pnl"],
+                         row["brier_score"], now)
+                    )
+                    await db.execute(
+                        "UPDATE weather_positions SET status='closed' WHERE id=?", (pos["id"],)
+                    )
+                except Exception as exc:
+                    print(f"[PositionScorer] Error scoring {ticker}: {exc}")
+            await db.commit()
+
+        if results:
+            await self._update_calibration_stats()
+        return results
 
     async def score_closed_positions(self, target_date: date) -> list[dict]:
         """
@@ -54,6 +180,8 @@ class PositionScorer:
                     entry_cents = pos["entry_price_cents"] or 0
                     pnl = (100 - entry_cents) / 100.0 * pos["quantity"] if actual_outcome == (1 if side == "yes" else 0) else -entry_cents / 100.0 * pos["quantity"]
 
+                    actual_temp = self._fetch_actual_temp(pos["city"], target_date, pos["direction"])
+
                     row = {
                         "weather_position_id": pos["id"],
                         "city": pos["city"],
@@ -63,6 +191,7 @@ class PositionScorer:
                         "market_prob": pos["market_prob"],
                         "model_prob": model_prob,
                         "edge": pos["edge"],
+                        "actual_temp": actual_temp,
                         "actual_outcome": actual_outcome,
                         "pnl": pnl,
                         "brier_score": score,
@@ -73,11 +202,13 @@ class PositionScorer:
                     await db.execute(
                         """INSERT OR IGNORE INTO position_outcomes
                            (weather_position_id, city, date, direction, market_ticker,
-                            market_prob, model_prob, edge, actual_outcome, pnl, brier_score, scored_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            market_prob, model_prob, edge, actual_temp, actual_outcome,
+                            pnl, brier_score, scored_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (row["weather_position_id"], row["city"], row["date"], row["direction"],
                          row["market_ticker"], row["market_prob"], row["model_prob"], row["edge"],
-                         row["actual_outcome"], row["pnl"], row["brier_score"], now)
+                         row["actual_temp"], row["actual_outcome"], row["pnl"],
+                         row["brier_score"], now)
                     )
                     await db.execute(
                         "UPDATE weather_positions SET status='closed' WHERE id=?", (pos["id"],)

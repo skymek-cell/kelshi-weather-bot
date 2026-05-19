@@ -632,16 +632,36 @@ def cmd_score_positions(args) -> None:
     from datetime import date
     from src.clients.kalshi_client import KalshiClient
     from src.weather.position_scorer import PositionScorer
-    target_str = getattr(args, "date", None) or date.today().isoformat()
-    target_date = date.fromisoformat(target_str)
+    target_str = getattr(args, "date", None)
     db_path = os.getenv("DATABASE_URL", "trading_system.db").replace("sqlite:///", "")
 
     async def _run():
         client = KalshiClient()
         try:
             scorer = PositionScorer(db_path=db_path, kalshi_client=client)
-            results = await scorer.score_closed_positions(target_date)
-            print(f"Scored {len(results)} positions for {target_date}.")
+            if target_str:
+                target_date = date.fromisoformat(target_str)
+                results = await scorer.score_closed_positions(target_date)
+                print(f"Scored {len(results)} positions for {target_date}.")
+            else:
+                results = await scorer.score_all_open_positions()
+                if results:
+                    by_city: dict = {}
+                    for r in results:
+                        by_city.setdefault(r["city"], []).append(r)
+                    print(f"Scored {len(results)} position(s) across {len(by_city)} city/cities:")
+                    for city, rows in sorted(by_city.items()):
+                        wins = sum(1 for r in rows if r["pnl"] > 0)
+                        total_pnl = sum(r["pnl"] for r in rows)
+                        avg_brier = sum(r["brier_score"] for r in rows) / len(rows)
+                        print(
+                            f"  {city:<22} {len(rows):>3} trades  "
+                            f"W/L {wins}/{len(rows)-wins}  "
+                            f"P&L ${total_pnl:+.2f}  "
+                            f"Brier {avg_brier:.3f}"
+                        )
+                else:
+                    print("No resolved positions to score.")
         finally:
             await client.close()
 
@@ -992,13 +1012,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp = subparsers.add_parser(
         "score-positions",
         help="Score closed weather positions",
-        description="Score closed weather positions and update per-city calibration stats.",
+        description=(
+            "Sweep all open weather positions and score any whose Kalshi market has resolved. "
+            "Fetches actual temperatures from Open-Meteo archive. "
+            "Pass --date YYYY-MM-DD to restrict to a single target date."
+        ),
     )
     p_sp.add_argument(
         "--date",
         type=str,
         default=None,
-        help="Target date YYYY-MM-DD (default: today)",
+        help="Restrict scoring to a single target date YYYY-MM-DD (default: sweep all open positions)",
     )
     p_sp.set_defaults(func=cmd_score_positions)
 
