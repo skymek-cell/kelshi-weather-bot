@@ -3,6 +3,9 @@ from scipy.stats import norm
 
 MIN_LIQUIDITY_USD = 500
 MAX_HOURS_TO_CLOSE = 48
+MAX_EDGE = 0.35          # edges above this are almost certainly model error, not real alpha
+MIN_MARKET_PROB = 0.08   # don't bet YES against a market priced below 8¢ unless model is very sure
+MIN_MODEL_PROB_FOR_THIN_MARKET = 0.60  # model confidence required when market_prob < MIN_MARKET_PROB
 
 
 def compute_model_prob(corrected_forecast: float, rmse: float, threshold: float, direction: str) -> float:
@@ -39,4 +42,8 @@ class TradeSignal:
             return cls(False, edge, model_prob, market_prob, "too_far_out")
         if edge < min_edge:
             return cls(False, edge, model_prob, market_prob, "edge_below_threshold")
+        if edge > MAX_EDGE:
+            return cls(False, edge, model_prob, market_prob, "edge_implausibly_large")
+        if market_prob < MIN_MARKET_PROB and model_prob < MIN_MODEL_PROB_FOR_THIN_MARKET:
+            return cls(False, edge, model_prob, market_prob, "market_too_one_sided")
         return cls(True, edge, model_prob, market_prob, "signal_ok")

@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS weather_positions (
     edge REAL,
     quantity INTEGER,
     entry_price_cents INTEGER,
+    corrected_forecast REAL,
+    threshold REAL,
     placed_at TEXT,
     live INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'open',
@@ -86,6 +88,11 @@ async def initialize_weather_schema(db_path: str) -> None:
         for col, default in [("precip_probability", "0"), ("windspeed_max", "0")]:
             try:
                 await db.execute(f"ALTER TABLE weather_forecasts ADD COLUMN {col} REAL DEFAULT {default}")
+            except Exception:
+                pass  # column already exists
+        for col in ["corrected_forecast", "threshold"]:
+            try:
+                await db.execute(f"ALTER TABLE weather_positions ADD COLUMN {col} REAL")
             except Exception:
                 pass  # column already exists
         await db.commit()

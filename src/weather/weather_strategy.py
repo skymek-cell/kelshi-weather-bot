@@ -293,11 +293,12 @@ class WeatherStrategy:
             await db.execute(
                 """INSERT OR IGNORE INTO weather_positions
                    (city, target_date, direction, market_ticker, model_prob, market_prob,
-                    edge, quantity, entry_price_cents, placed_at, live)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    edge, quantity, entry_price_cents, corrected_forecast, threshold, placed_at, live)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (candidate.city.name, candidate.target_date.isoformat(), candidate.direction,
                  candidate.market_ticker, candidate.model_prob, candidate.market_prob,
-                 candidate.signal.edge, quantity, price_cents, now, int(not self._paper_mode))
+                 candidate.signal.edge, quantity, price_cents,
+                 candidate.corrected_forecast, candidate.threshold, now, int(not self._paper_mode))
             )
             await db.commit()
 
